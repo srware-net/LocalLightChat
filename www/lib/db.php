@@ -325,6 +325,7 @@ function llc_migrate(PDO $db): void {
       headers TEXT NULL,
       notes TEXT NOT NULL DEFAULT '',
       enabled INTEGER NOT NULL DEFAULT 1,
+      connection_type TEXT NOT NULL DEFAULT 'openai_compatible',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -341,11 +342,43 @@ function llc_migrate(PDO $db): void {
       headers TEXT NULL,
       notes TEXT NOT NULL DEFAULT '',
       enabled INTEGER NOT NULL DEFAULT 1,
+      connection_type TEXT NOT NULL DEFAULT 'openai_compatible',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
   ");
 
+
+  // Personal credentials. Never share through the global connections table.
+  $db->exec("CREATE TABLE IF NOT EXISTS chatgpt_credentials (
+    connection_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    credentials_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY(connection_id) REFERENCES connections(id) ON DELETE CASCADE,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+  )");
+
+  // Short-lived browser-initiated SIWC OAuth transactions, bound to a LocalLightChat login.
+  $db->exec("CREATE TABLE IF NOT EXISTS chatgpt_auth_attempts (
+    state_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    session_hash TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    verifier TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    result_label TEXT NOT NULL DEFAULT '',
+    result_error TEXT NOT NULL DEFAULT '',
+    completed_at INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+  )");
+  $colsChatgpt = array_column($db->query("PRAGMA table_info(chatgpt_auth_attempts)")->fetchAll(), 'name');
+  foreach (['status'=>"TEXT NOT NULL DEFAULT 'pending'",'result_label'=>"TEXT NOT NULL DEFAULT ''",
+            'result_error'=>"TEXT NOT NULL DEFAULT ''",'completed_at'=>"INTEGER NOT NULL DEFAULT 0"] as $col=>$definition) {
+    if (!in_array($col,$colsChatgpt,true)) $db->exec('ALTER TABLE chatgpt_auth_attempts ADD COLUMN "'.$col.'" '.$definition);
+  }
 
   // Settings is now per-user: (user_id, k) → v
   $db->exec("
@@ -498,7 +531,15 @@ function llc_migrate(PDO $db): void {
   if (!in_array('enabled', $colsConn, true)) {
     $db->exec("ALTER TABLE connections ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1");
   }
+  if (!in_array('connection_type', $colsConn, true)) {
+    $db->exec("ALTER TABLE connections ADD COLUMN connection_type TEXT NOT NULL DEFAULT 'openai_compatible'");
+  }
 
+
+  $colsGlobalConn = array_column($db->query("PRAGMA table_info(global_connections)")->fetchAll(), 'name');
+  if (!in_array('connection_type', $colsGlobalConn, true)) {
+    $db->exec("ALTER TABLE global_connections ADD COLUMN connection_type TEXT NOT NULL DEFAULT 'openai_compatible'");
+  }
 
   // Legacy compatibility:
   // Earlier versions treated "global connections" as rows in `connections` owned by superadmin(s).
@@ -509,7 +550,7 @@ function llc_migrate(PDO $db): void {
       SELECT c.id,c.label,c.prefix,c.base_url,c.api_key,c.headers,c.notes,c.enabled,c.created_at,c.updated_at
       FROM connections c
       JOIN users u ON u.id=c.user_id
-      WHERE u.role='superadmin'
+      WHERE u.role='superadmin' AND c.connection_type='openai_compatible'
       ORDER BY c.created_at ASC
     ")->fetchAll(PDO::FETCH_ASSOC);
 
@@ -530,7 +571,7 @@ function llc_migrate(PDO $db): void {
   ]);
       }
       // Remove migrated legacy rows to avoid duplicates.
-      $db->exec("DELETE FROM connections WHERE user_id IN (SELECT id FROM users WHERE role='superadmin')");
+      $db->exec("DELETE FROM connections WHERE connection_type='openai_compatible' AND user_id IN (SELECT id FROM users WHERE role='superadmin')");
     }
   }
 

@@ -136,6 +136,28 @@ function llc_mcp_normalize_headers($raw): array {
   return $out;
 }
 
+// null = unrestricted (including newly discovered tools); [] = explicitly none.
+function llc_mcp_normalize_tool_names($raw): array {
+  if (!is_array($raw)) throw new RuntimeException('MCP tool names must be an array');
+  $names = [];
+  foreach ($raw as $name) {
+    if (!is_string($name) || trim($name) === '') throw new RuntimeException('Invalid MCP tool name');
+    $names[] = $name;
+  }
+  return array_values(array_unique($names, SORT_STRING));
+}
+
+function llc_mcp_tool_enabled(array $server, string $remoteName): bool {
+  $allowed = $server['allowed_tools'] ?? null;
+  return $allowed === null || (is_array($allowed) && in_array($remoteName, $allowed, true));
+}
+
+function llc_mcp_require_tool_enabled(array $server, string $remoteName): void {
+  if (!llc_mcp_tool_enabled($server, $remoteName)) {
+    throw new RuntimeException('MCP tool disabled in Settings: ' . $remoteName);
+  }
+}
+
 function llc_mcp_normalize_server(array $it, int $index = 0): array {
   $id = llc_mcp_server_id((string)($it['id'] ?? $it['name'] ?? ''), $index);
   $name = trim((string)($it['name'] ?? $it['title'] ?? $id));
@@ -163,6 +185,8 @@ function llc_mcp_normalize_server(array $it, int $index = 0): array {
     'max_response_bytes' => $maxResponse,
     'follow_exec_jobs' => $followExecJobs,
     'protocol_version' => $protocolVersion,
+    'allowed_tools' => isset($it['allowed_tools']) ? llc_mcp_normalize_tool_names($it['allowed_tools']) : null,
+    'known_tools' => llc_mcp_normalize_tool_names($it['known_tools'] ?? []),
   ];
 }
 
@@ -573,6 +597,7 @@ function llc_mcp_openai_parameters_schema($rawSchema): array {
 }
 
 function llc_mcp_request(array $server, array &$runtime, string $method, array $params = [], ?callable $onWait = null, ?callable $onAbort = null): array {
+  if ($method === 'tools/call') llc_mcp_require_tool_enabled($server, (string)($params['name'] ?? ''));
   $id = (int)$runtime['next_id'];
   $runtime['next_id'] = $id + 1;
   $response = llc_mcp_http_post($server, ['jsonrpc'=>'2.0','id'=>$id,'method'=>$method,'params'=>llc_mcp_params_value($params)], $runtime, false, $onWait, $onAbort);
@@ -629,19 +654,29 @@ function &llc_mcp_runtime(PDO $db, array $u, array $server): array {
   return $runtime;
 }
 
+function llc_mcp_fetch_tool_pages(array $server, array &$runtime): array {
+  $all = []; $cursor = null; $seen = [];
+  for ($page = 0; $page < 20; $page++) {
+    $response = llc_mcp_request($server, $runtime, 'tools/list', $cursor === null ? [] : ['cursor'=>$cursor]);
+    $result = $response['result'] ?? null;
+    if (!is_array($result) || !is_array($result['tools'] ?? null)) throw new RuntimeException('Invalid MCP tool list');
+    foreach ($result['tools'] as $tool) {
+      if (is_array($tool) && is_string($tool['name'] ?? null) && trim($tool['name']) !== '') $all[] = $tool;
+    }
+    $next = (string)($result['nextCursor'] ?? '');
+    if ($next === '') return $all;
+    if (isset($seen[$next])) throw new RuntimeException('Repeated MCP tool list cursor');
+    $seen[$next] = true;
+    $cursor = $next;
+  }
+  throw new RuntimeException('MCP tool list exceeds pagination limit');
+}
+
 function llc_mcp_list_tools(PDO $db, array $u, array $server, bool $force = false, bool $allowSessionRecovery = true): array {
   $runtime =& llc_mcp_runtime($db,$u,$server);
   if (!$force && is_array($runtime['tools'])) return $runtime['tools'];
-  $all=[]; $cursor=null;
   try {
-    for ($page=0;$page<20;$page++) {
-      $response = llc_mcp_request($server,$runtime,'tools/list',$cursor===null?[]:['cursor'=>$cursor]);
-      $result = is_array($response['result']) ? $response['result'] : [];
-      foreach ((array)($result['tools'] ?? []) as $tool) if (is_array($tool)) $all[]=$tool;
-      $next = trim((string)($result['nextCursor'] ?? ''));
-      if ($next==='') break;
-      $cursor=$next;
-    }
+    $all = llc_mcp_fetch_tool_pages($server, $runtime);
   } catch (Throwable $e) {
     // A persisted session can legitimately disappear after gateway restart or
     // idle expiry. 404 means the request was not forwarded to the old child, so
@@ -720,13 +755,14 @@ function llc_mcp_openai_tools(PDO $db, array $u, array $enabledServerIds, array 
   $tools=[]; $used=[];
   foreach (llc_mcp_servers_config($db,$u) as $server) {
     $serverId=(string)$server['id'];
-    if (empty($enabled[$serverId])) continue;
+    if (empty($enabled[$serverId]) || ($server['allowed_tools'] ?? null) === []) continue;
     try {
       $remoteTools=llc_mcp_list_tools($db,$u,$server);
       $runtime =& llc_mcp_runtime($db,$u,$server);
+      $runtime['tool_map'] = [];
       foreach ($remoteTools as $remote) {
-        $remoteName=trim((string)($remote['name'] ?? ''));
-        if ($remoteName==='') continue;
+        $remoteName=(string)($remote['name'] ?? '');
+        if (trim($remoteName)==='' || !llc_mcp_tool_enabled($server, $remoteName)) continue;
         if (!llc_mcp_tool_allowed_for_capabilities($remote, $modelCapabilities)) continue;
         $openaiName=llc_mcp_safe_openai_tool_name($serverId,$remoteName);
         if (isset($used[$openaiName])) $openaiName=substr($openaiName,0,54).'_'.substr(hash('sha256',$remoteName),0,9);
@@ -787,7 +823,7 @@ function llc_mcp_process_live_preview_max_chars(): int {
 function llc_mcp_emit_process_progress(array $server, array &$runtime,
   string $jobId, ?callable $onProgress, ?callable $onWait = null,
   ?callable $onAbort = null): void {
-  if ($onProgress === null || $jobId === '') return;
+  if ($onProgress === null || $jobId === '' || !llc_mcp_tool_enabled($server, 'process_status')) return;
   try {
     $statusResponse = llc_mcp_request($server, $runtime, 'tools/call', [
       'name'=>'process_status',
@@ -818,7 +854,8 @@ function llc_mcp_emit_process_progress(array $server, array &$runtime,
 function llc_mcp_follow_exec_job(array $server, array &$runtime, array $initialResponse,
   array $execArguments = [], ?callable $onWait = null,
   ?callable $onAbort = null, ?callable $onProgress = null): array {
-  if (array_key_exists('follow_exec_jobs', $server) && empty($server['follow_exec_jobs'])) {
+  if ((array_key_exists('follow_exec_jobs', $server) && empty($server['follow_exec_jobs'])) ||
+      !llc_mcp_tool_enabled($server, 'process_wait')) {
     return $initialResponse;
   }
 
@@ -843,11 +880,13 @@ function llc_mcp_follow_exec_job(array $server, array &$runtime, array $initialR
     // fail-safe so a buggy/older server cannot keep the browser activity open
     // forever after the caller supplied a finite lifetime timeout.
     if ($lifetimeTimeoutMs > 0 && $durationMs >= ($lifetimeTimeoutMs + $watchdogGraceMs)) {
+      $cancelSent = false;
       try {
         llc_mcp_request($server, $runtime, 'tools/call', [
           'name'=>'process_cancel',
           'arguments'=>['job_id'=>$jobId],
         ], $onWait, $onAbort);
+        $cancelSent = true;
       } catch (Throwable $_) {
         // Keep producing a truthful synthetic timeout result below even if the
         // emergency cancellation request itself failed.
@@ -866,7 +905,9 @@ function llc_mcp_follow_exec_job(array $server, array &$runtime, array $initialR
       $result['isError'] = true;
       $result['content'] = [[
         'type'=>'text',
-        'text'=>'PROCESS STOPPED BY CLIENT TIMEOUT WATCHDOG. The MCP server did not finalize the managed job within the requested lifetime timeout plus a short termination grace period. An emergency process_cancel was sent.',
+        'text'=>$cancelSent
+          ? 'PROCESS STOPPED BY CLIENT TIMEOUT WATCHDOG. The MCP server did not finalize the managed job within the requested lifetime timeout plus a short termination grace period. An emergency process_cancel was sent.'
+          : 'CLIENT TIMEOUT WATCHDOG. The MCP server did not finalize the managed job. Cancellation was disabled or failed; the remote process may still be running.',
       ]];
       break;
     }
@@ -897,6 +938,12 @@ function llc_mcp_call_openai_tool(PDO $db, array $u, string $openaiName, array $
   if (!$mapping) throw new RuntimeException('Unknown or undiscovered MCP tool: '.$openaiName);
   $server=$mapping['server'];
   $remoteName=(string)$mapping['remote_name'];
+  // Re-read the stored policy so a mapping from an earlier agent round cannot
+  // bypass a setting changed while the model was generating.
+  $currentServer = llc_mcp_server_by_id($db, $u, (string)$server['id']);
+  if (!$currentServer) throw new RuntimeException('MCP server no longer configured');
+  llc_mcp_require_tool_enabled($currentServer, $remoteName);
+  $server['allowed_tools'] = $currentServer['allowed_tools'];
   // Image-producing MCP tools can contain large Base64 payloads. Tool metadata
   // may request special image handling, so reserve enough response room before
   // detaching the binary payload from the textual tool result.
@@ -1021,6 +1068,7 @@ function llc_mcp_call_openai_tool(PDO $db, array $u, string $openaiName, array $
 function llc_mcp_cancel_job(PDO $db, array $u, string $serverId, string $jobId): array {
   $server = llc_mcp_server_by_id($db, $u, $serverId);
   if (!$server) throw new RuntimeException('Unknown MCP server: ' . $serverId);
+  llc_mcp_require_tool_enabled($server, 'process_cancel');
   $jobId = trim($jobId);
   if ($jobId === '') throw new RuntimeException('Missing MCP job_id');
 
@@ -1076,9 +1124,8 @@ function llc_mcp_test(): void {
     $negotiated=trim((string)($initResult['protocolVersion'] ?? ''));
     if ($negotiated!=='') $runtime['protocol_version']=$negotiated;
     llc_mcp_notify($server,$runtime,'notifications/initialized',[]);
-    $list=llc_mcp_request($server,$runtime,'tools/list',[]);
-    $listResult=is_array($list['result']) ? $list['result'] : [];
-    $tools=array_values(array_filter((array)($listResult['tools'] ?? []),'is_array'));
+    $listStarted = microtime(true);
+    $tools = llc_mcp_fetch_tool_pages($server, $runtime);
     llc_json([
       'ok'=>true,
       'server'=>$server['name'],
@@ -1087,7 +1134,7 @@ function llc_mcp_test(): void {
       'server_info'=>$initResult['serverInfo'] ?? new stdClass(),
       'tool_count'=>count($tools),
       'tools'=>array_map(static fn(array $tool): array => ['name'=>(string)($tool['name'] ?? ''),'description'=>(string)($tool['description'] ?? '')],$tools),
-      'duration_ms'=>(int)$init['duration_ms']+(int)$list['duration_ms'],
+      'duration_ms'=>(int)$init['duration_ms']+(int)round((microtime(true)-$listStarted)*1000),
     ]);
   } catch (Throwable $e) {
     llc_json(['error'=>$e->getMessage()],400);

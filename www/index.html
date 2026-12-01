@@ -5,7 +5,7 @@
 <meta content="width=device-width, initial-scale=1.0, viewport-fit=cover" name="viewport"/>
 <title>LocalLightChat</title>
 <link rel="icon" type="image/png" href="assets/img/favicon.png"/>
-<link href="assets/css/app.css?v=30" rel="stylesheet"/>
+<link href="assets/css/app.css?v=39" rel="stylesheet"/>
 </head>
 <body><div class="app-container"><div class="sidebar">
 <div class="sidebar-header">
@@ -767,6 +767,43 @@
 <section class="tab-panel active" data-panel="general" id="tab-general" role="tabpanel">
   <div class="about-wrap">
     <h3>General</h3>
+    <div class="form-field llc-toggle-field" style="max-width:520px; margin-bottom:14px;">
+      <label class="llc-toggle-card" for="setting-auto-scroll">
+        <span class="llc-toggle-copy">
+          <span class="llc-toggle-title">Auto-scroll</span>
+          <span class="llc-setting-help">Automatically follow new content during responses, reasoning and agent activity. Default on. Turn off to read without being moved to the bottom.</span>
+        </span>
+        <span class="llc-switch">
+          <input id="setting-auto-scroll" type="checkbox" aria-label="Auto-scroll" checked />
+          <span class="llc-switch-track" aria-hidden="true"></span>
+        </span>
+      </label>
+    </div>
+    <div class="form-field llc-toggle-field" style="max-width:520px; margin-bottom:14px;">
+      <label class="llc-toggle-card" for="setting-syntax-highlighting">
+        <span class="llc-toggle-copy">
+          <span class="llc-toggle-title">Syntax highlighting</span>
+          <span class="llc-setting-help">Highlight programming languages in code blocks during and after generation. Default on.</span>
+        </span>
+        <span class="llc-switch">
+          <input id="setting-syntax-highlighting" type="checkbox" aria-label="Syntax highlighting" checked />
+          <span class="llc-switch-track" aria-hidden="true"></span>
+        </span>
+      </label>
+    </div>
+    <div class="form-field llc-toggle-field" style="max-width:520px; margin-bottom:14px;">
+      <label class="llc-toggle-card" for="setting-highlight-user-messages">
+        <span class="llc-toggle-copy">
+          <span class="llc-toggle-title">Highlight user messages</span>
+          <span class="llc-setting-help">Visually distinguish your messages from AI responses. Default off.</span>
+        </span>
+        <span class="llc-switch">
+          <input id="setting-highlight-user-messages" type="checkbox" aria-label="Highlight user messages" />
+          <span class="llc-switch-track" aria-hidden="true"></span>
+        </span>
+      </label>
+    </div>
+    <div class="settings-group-separator" aria-hidden="true"></div>
     <div class="hint" id="general-superadmin-note" style="margin-top:8px; margin-bottom:14px;">Only superadmins can change these global limits.</div>
 
     <div class="form-field" style="max-width:520px; margin-bottom:14px;">
@@ -1834,18 +1871,27 @@
 <div class="panel-header">
 <div>
 <h3>Connections</h3>
-<p class="muted">Manage OpenAI-API compatible endpoints (e.g. openrouter.ai, api.openai.com). Stored locally.</p>
+<p class="muted">Manage OpenAI-compatible endpoints and personal ChatGPT subscriptions.</p>
 </div>
 <button class="btn btn-primary" id="conn-add-btn">+ New Connection</button>
 </div>
 <div class="empty-state hidden" id="conn-empty">
 <div class="empty-title">No connections yet</div>
-<div class="empty-sub">Create your first connection — name, base URL, and key.</div>
+<div class="empty-sub">Create your first connection — API endpoint or personal ChatGPT subscription.</div>
 </div>
 <div aria-live="polite" class="conn-list" id="conn-list"></div>
 <!-- Add/Edit Form -->
 <div class="conn-form hidden" id="conn-form">
 <input id="conn-id" name="id" type="hidden"/>
+<div class="form-field" id="conn-type-field" style="margin-bottom:12px;">
+<label for="conn-type">Connection Type</label>
+<select id="conn-type" name="connection_type">
+<option value="openai_compatible">OpenAI-Compatible API</option>
+<option value="chatgpt">ChatGPT Subscription (personal)</option>
+<option value="claude" hidden disabled>Claude Code CLI</option>
+</select>
+</div>
+<div id="conn-api-fields">
 <div class="form-grid">
 <div class="form-field">
 <label for="conn-label">Name</label>
@@ -1879,6 +1925,87 @@
 <button class="btn btn-ghost" id="conn-cancel-btn" type="button">Cancel</button>
 </div>
 <div aria-live="polite" class="conn-test-result hidden" id="conn-test-result"></div>
+</div><!-- conn-api-fields -->
+<div class="hidden" id="conn-chatgpt-fields">
+  <p><strong>ChatGPT Subscription</strong> — connect your personal ChatGPT plan without an API key.</p>
+  <div class="form-actions" style="margin:14px 0 8px;">
+    <button class="btn btn-primary" type="button" id="conn-chatgpt-start">Continue with ChatGPT</button>
+    <button class="btn btn-ghost" type="button" id="conn-chatgpt-cancel">Cancel</button>
+  </div>
+  <div class="conn-test-result hidden" id="conn-chatgpt-result" aria-live="polite"></div>
+  <button class="btn btn-ghost hidden" type="button" id="conn-chatgpt-manual-trigger">Having trouble? Complete manually</button>
+  <p class="hint" id="conn-chatgpt-local-hint">Local installs with the nginx loopback callback can connect automatically. Remote installations can still use the browser-only manual method.</p>
+</div><!-- conn-chatgpt-fields -->
+<div class="hidden" id="conn-claude-fields">
+  <p class="hint">Use Claude Code installed on this server as a shared connection.</p>
+  <p class="hint">Install Claude Code system-wide on the LLC server (recommended on Linux: apt, dnf or apk). LLC stores its private Claude profile in data/claude. Sign in through the official Claude Code flow to connect automatically. <a href="https://code.claude.com/docs/en/setup#install-with-linux-package-managers" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline">Linux installation guide</a> · <a href="https://code.claude.com/docs/en/setup" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline">Other platforms</a></p>
+  <div class="conn-test-result" id="conn-claude-result" aria-live="polite">Checking Claude…</div>
+  <div class="form-actions claude-actions">
+    <button class="btn btn-ghost" type="button" id="conn-claude-refresh">Refresh</button>
+    <button class="btn btn-primary hidden" type="button" id="conn-claude-signin">Sign in to Claude Code</button>
+    <button class="btn btn-primary" type="button" id="conn-claude-add" disabled>Add connection</button>
+    <button class="btn btn-ghost" type="button" id="conn-claude-cancel">Cancel</button>
+  </div>
+  <div class="hidden" id="conn-claude-login-panel">
+    <p class="hint">Open the official sign-in page and authorize Claude Code. Keep this page open.</p>
+    <a class="btn btn-ghost hidden" id="conn-claude-login-link" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Open Claude sign-in</a>
+    <div class="hidden form-field" id="conn-claude-code-panel">
+      <label for="conn-claude-code" class="hint">If Claude displays a one-time code, paste it here.</label>
+      <input id="conn-claude-code" type="password" autocomplete="off" spellcheck="false" maxlength="4096" placeholder="One-time code" />
+      <button class="btn btn-ghost" type="button" id="conn-claude-send-code">Submit code</button>
+      <p class="hint" id="conn-claude-code-status" aria-live="polite"></p>
+    </div>
+  </div>
+  <details class="claude-diagnostics">
+
+    <summary>Diagnostics</summary>
+    <p class="hint" id="conn-claude-profile"></p>
+    <p class="hint">Keep data/claude private. Apache/IIS deny rules are created automatically. For other web servers, block direct HTTP access to this directory.</p>
+    <div class="hidden" id="conn-claude-terminal">
+      <p class="hint" id="conn-claude-terminal-hint">Terminal fallback (cancel any running login first): run the official CLI using this profile as the PHP service account.</p>
+      <code id="conn-claude-terminal-command" style="white-space:pre-wrap;overflow-wrap:anywhere"></code>
+      <p class="hint">On a remote single-worker web server, manual code submission cannot run alongside the login stream. Use the terminal fallback in that case.</p>
+    </div>
+    <p class="hint">The connection test uses Claude model quota.</p>
+    <div class="form-actions claude-actions">
+      <button class="btn btn-ghost" type="button" id="conn-claude-test" disabled>Test connection</button>
+    </div>
+  </details>
+</div><!-- conn-claude-fields -->
+
+<!-- The manual workflow stays inside a popup, not permanently on the Connections form. -->
+<div class="llc-cgpt-modal hidden" id="conn-chatgpt-remote-modal" role="dialog" aria-modal="true" aria-labelledby="conn-chatgpt-remote-title">
+  <div class="llc-cgpt-modal-backdrop" id="conn-chatgpt-modal-backdrop"></div>
+  <div class="llc-cgpt-modal-panel">
+    <div class="llc-cgpt-modal-header">
+      <strong id="conn-chatgpt-remote-title">ChatGPT sign-in – manual callback</strong>
+      <button class="btn btn-ghost" type="button" id="conn-chatgpt-modal-close" aria-label="Close">✕</button>
+    </div>
+    <div class="llc-cgpt-modal-body">
+      <p id="conn-chatgpt-remote-intro">LocalLightChat is not running on the same loopback address as this browser, so the automatic callback cannot be received. You can still connect entirely through the web interface:</p>
+      <ol class="llc-cgpt-instructions">
+        <li>Click <strong>Continue with ChatGPT</strong> and approve access in the new browser tab.</li>
+        <li>After approval, copy the <strong>full URL</strong> from that tab's address bar (even if it shows a connection error).</li>
+        <li>Paste it here and select <strong>Complete connection</strong>.</li>
+      </ol>
+      <div class="form-actions" id="conn-chatgpt-modal-actions">
+        <button class="btn btn-primary" type="button" id="conn-chatgpt-modal-start">Continue with ChatGPT</button>
+        <button class="btn btn-ghost" type="button" id="conn-chatgpt-modal-cancel">Cancel</button>
+      </div>
+      <div class="hidden" id="conn-chatgpt-return">
+        <div class="form-field">
+          <label for="conn-chatgpt-callback">Full callback URL</label>
+          <textarea id="conn-chatgpt-callback" rows="3" placeholder="http://127.0.0.1:.../auth/callback?code=..." autocomplete="off" spellcheck="false"></textarea>
+        </div>
+        <div class="form-actions" style="margin-top:10px;">
+          <button class="btn btn-primary" type="button" id="conn-chatgpt-finish">Complete connection</button>
+          <a href="#" class="btn btn-ghost hidden" id="conn-chatgpt-open" target="_blank" rel="noopener noreferrer">Open ChatGPT sign-in</a>
+        </div>
+      </div>
+      <div class="conn-test-result hidden" id="conn-chatgpt-modal-result" aria-live="polite"></div>
+    </div>
+  </div>
+</div>
 </div>
 </section>
 
@@ -2007,7 +2134,7 @@
 <p>LocalLightChat - the high performance chat frontend.</p>
 <p><strong>Project URL:</strong> <a href="https://www.locallightai.com/llc/" target="_blank" rel="noopener">https://www.locallightai.com/llc/</a></p>
 <ul class="about-list">
-<li><strong>Version:</strong> 1.0.0</li>
+<li><strong>Version:</strong> 1.1.0</li>
 <li><strong>License:</strong> Apache License 2.0</li>
 <li><strong>Third-Party Notices:</strong> <a href="https://www.locallightai.com/llc/3rdparty.txt" target="_blank" rel="noopener">Tools & Licenses</a></li>
 <li><strong>Author:</strong> <a href="https://www.srware.net/en/" target="_blank" rel="noopener">SRWare</a></li>
@@ -2243,6 +2370,11 @@
         </div>
       </details>
 
+      <details class="mcp-tool-details" id="mcp-editor-tools">
+        <summary>Tools <span class="hint" id="mcp-editor-tools-summary"></span></summary>
+        <div id="mcp-editor-tools-body"></div>
+      </details>
+
       <div class="conn-test-result hidden" id="mcp-editor-result" aria-live="polite"></div>
     </div>
 
@@ -2272,5 +2404,5 @@
   </div>
 </div>
 
-<script defer="" src="assets/js/app.js?v=73" type="module"></script></body>
+<script defer="" src="assets/js/app.js?v=90" type="module"></script></body>
 </html>

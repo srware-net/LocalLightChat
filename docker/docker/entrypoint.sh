@@ -12,6 +12,7 @@ mkdir -p \
   "$DATA_ROOT/data/rag" \
   "$DATA_ROOT/data/mcp" \
   "$DATA_ROOT/data/artifacts" \
+  "$DATA_ROOT/data/claude" \
   "$DATA_ROOT/uploads" \
   "$DATA_ROOT/workspaces" \
   "$DATA_ROOT/tmp"
@@ -21,6 +22,8 @@ rm -rf /var/www/html/uploads
 ln -sfn "$DATA_ROOT/uploads" /var/www/html/uploads
 
 chown -R www-data:www-data "$DATA_ROOT"
+# The data volume may already exist from an earlier LLC installation.
+chmod 0700 "$DATA_ROOT/data/claude"
 
 for file in "$RAG_BIN" "$MCP_BIN" "$RAG_CONFIG" "$MCP_CONFIG"; do
   if [[ ! -e "$file" ]]; then

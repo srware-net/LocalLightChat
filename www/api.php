@@ -10,6 +10,7 @@ unset($__llc_cfg);
 
 // Debug defaults (all optional; set in config.php)
 if (!defined('LLC_DEBUG')) define('LLC_DEBUG', false);
+if (!defined('LLC_ENABLE_CHATGPT_PLAN_CONNECTION')) define('LLC_ENABLE_CHATGPT_PLAN_CONNECTION', true);
 // If LLC_DEBUG is on, log to file by default.
 if (!defined('LLC_DEBUG_LOG')) define('LLC_DEBUG_LOG', (bool)LLC_DEBUG);
 // Optional: emit debug info as SSE status pills (only for streaming endpoints).
@@ -52,6 +53,10 @@ function llc_artifacts_dir(): string {
 }
 
 require_once __DIR__ . '/lib/db.php';
+// OpenAI-compatible chat/completions and /models provider implementation.
+require_once __DIR__ . '/lib/connections/openai_compatible.php';
+require_once __DIR__ . '/lib/connections/chatgpt.php';
+require_once __DIR__ . '/lib/connections/claude.php';
 require_once __DIR__ . '/lib/rag.php';
 require_once __DIR__ . '/lib/mcp.php';
 require_once __DIR__ . '/lib/locallightai.php';
@@ -136,6 +141,16 @@ try {
     case 'conn_delete': llc_conn_delete(); break;
     case 'conn_set_enabled': llc_conn_set_enabled(); break;
     case 'conn_test': llc_conn_test(); break;
+    case 'claude_status': llc_claude_status_action(); break;
+    case 'claude_login': llc_claude_login_action(); break;
+    case 'claude_login_code': llc_claude_login_code_action(); break;
+    case 'claude_test': llc_claude_test_action(); break;
+    case 'claude_connect': llc_claude_connect_action(); break;
+    case 'chatgpt_import': llc_chatgpt_import(); break;
+    case 'chatgpt_auth_start': llc_chatgpt_auth_start(); break;
+    case 'chatgpt_auth_finish': llc_chatgpt_auth_finish(); break;
+    case 'chatgpt_auth_status': llc_chatgpt_auth_status(); break;
+    case 'chatgpt_auth_callback': llc_chatgpt_auth_callback(); break;
     case 'model_unload': llc_model_unload(); break;
     case 'model_events': llc_model_events(); break;
     case 'model_context': llc_model_context(); break;
@@ -181,6 +196,8 @@ try {
     default: llc_json(['error'=>'Unknown action'], 400);
   }
 } catch (Throwable $e) {
+  // Exceptions after the chat SSE stream has started must remain SSE frames.
+  if ($action === 'chat_stream' && headers_sent()) llc_sse_error($e->getMessage());
   llc_json(['error'=>$e->getMessage()], 500);
 }
 
@@ -724,7 +741,7 @@ function llc_connections_for_user(PDO $db, array $u, bool $includeSecretsForEdit
 
   // Global first (shared table).
   if ($inheritGlobals || $isSuper) {
-    $rows = $db->query("SELECT id,label,prefix,base_url,enabled,api_key,headers,notes,created_at,updated_at FROM global_connections ORDER BY created_at ASC")->fetchAll();
+    $rows = $db->query("SELECT id,label,prefix,base_url,enabled,api_key,headers,notes,created_at,updated_at,connection_type FROM global_connections ORDER BY created_at ASC")->fetchAll();
     foreach ($rows as $r) {
       $r['readonly'] = $isSuper ? 0 : 1;
 
@@ -736,16 +753,27 @@ function llc_connections_for_user(PDO $db, array $u, bool $includeSecretsForEdit
         if (!$includeSecretsForGlobal) { $r['api_key'] = ''; $r['headers'] = ''; }
       }
 
+      $r['scope'] = 'global';
+      if (llc_claude_is($r)) { $r['api_key']=''; $r['headers']=''; }
       $out[] = $r;
     }
   }
 
   // Own connections
-  if ($canOwn && $uid !== '') {
-    $st = $db->prepare("SELECT id,label,prefix,base_url,enabled,api_key,headers,notes,created_at,updated_at,user_id FROM connections WHERE user_id=? ORDER BY created_at ASC");
+  if (($canOwn || $isSuper) && $uid !== '') {
+    $st = $db->prepare("SELECT id,label,prefix,base_url,enabled,api_key,headers,notes,created_at,updated_at,user_id,connection_type FROM connections WHERE user_id=? ORDER BY created_at ASC");
     $st->execute([$uid]);
     $rows = $st->fetchAll();
     foreach ($rows as $r) {
+      if (llc_claude_is($r)) {
+        if (!llc_is_superadmin_user($u)) continue;
+        $r['api_key']=''; $r['headers']=''; $r['scope']='private';
+      }
+      if (($r['connection_type'] ?? 'openai_compatible') === 'chatgpt') {
+        if (!llc_cgpt_enabled()) continue;
+        $r['api_key'] = ''; $r['headers'] = '';
+        $r['scope'] = 'private';
+      }
       $r['readonly'] = 0;
       if (!$includeSecretsForEditable) { $r['api_key'] = ''; $r['headers'] = ''; }
       $out[] = $r;
@@ -798,10 +826,15 @@ function llc_conn_accessible(PDO $db, array $u, string $connId): bool {
   $uid = (string)($u['id'] ?? '');
 
   // Own
-  if (llc_can_manage_own_connections($db, $u) && $uid !== '') {
-    $st = $db->prepare("SELECT 1 FROM connections WHERE id=? AND user_id=?");
+  if ((llc_can_manage_own_connections($db, $u) || llc_is_superadmin_user($u)) && $uid !== '') {
+    $st = $db->prepare("SELECT connection_type FROM connections WHERE id=? AND user_id=?");
     $st->execute([$connId, $uid]);
-    if ($st->fetchColumn()) return true;
+    $type=$st->fetchColumn();
+    if ($type!==false) {
+      if ($type==='chatgpt' && !llc_cgpt_enabled()) return false;
+      if ($type==='claude' && !llc_is_superadmin_user($u)) return false;
+      return true;
+    }
   }
 
   // Global (shared table).
@@ -818,7 +851,7 @@ function llc_conn_accessible(PDO $db, array $u, string $connId): bool {
     try {
       $sa = llc_superadmin_ids($db);
       $ph = implode(',', array_fill(0, count($sa), '?'));
-      $st2 = $db->prepare("SELECT 1 FROM connections WHERE id=? AND user_id IN ($ph)");
+      $st2 = $db->prepare("SELECT 1 FROM connections WHERE id=? AND user_id IN ($ph) AND connection_type NOT IN ('chatgpt','claude')");
       $st2->execute(array_merge([$connId], $sa));
       if ($st2->fetchColumn()) return true;
     } catch (Throwable $_) {
@@ -835,10 +868,12 @@ function llc_conn_resolve(PDO $db, array $u, string $connId): ?array {
   $uid = (string)($u['id'] ?? '');
 
   // Own connection
-  if (llc_can_manage_own_connections($db, $u) && $uid !== '') {
+  if ((llc_can_manage_own_connections($db, $u) || llc_is_superadmin_user($u)) && $uid !== '') {
     $st = $db->prepare("SELECT * FROM connections WHERE id=? AND user_id=? LIMIT 1");
     $st->execute([$connId, $uid]);
     $r = $st->fetch();
+    if ($r && llc_cgpt_is($r) && !llc_cgpt_enabled()) return null;
+    if ($r && llc_claude_is($r) && !llc_is_superadmin_user($u)) return null;
     if ($r) return $r;
   }
 
@@ -1764,7 +1799,7 @@ function llc_agent_compact_resolve_model(PDO $db, array $u, string $uid, array $
     }
   }
 
-  $backend = llc_model_backend_type_for_request($db, $uid, $connectionId, $model);
+  $backend = llc_claude_is($conn) ? '' : llc_model_backend_type_for_request($db, $uid, $connectionId, $model);
   $label = $model;
   $raw = (string)(llc_get_setting($db, $uid, 'models_cache_json') ?? '[]');
   $models = json_decode($raw, true);
@@ -1836,20 +1871,19 @@ function llc_agent_compact_completion(array $resolved, string $systemPrompt, str
     $payload = array_merge($payload, llc_apply_reasoning_effort_param(['reasoning_effort'=>'none'], $conn));
   }
 
-  if ($backend !== 'llamacpp') {
-    $resp = llc_http_post_json_keepalive($url, llc_agent_compact_headers($conn, false), $payload, 12.0);
+  if (!llc_backend_supports_prompt_progress($backend)) {
+    $resp = llc_claude_is($conn) ? llc_claude_completion($conn,$payload,null,null,"llc_claude_ping") : (llc_cgpt_is($conn) ? llc_cgpt_completion($conn,$payload) : llc_http_post_json_keepalive($url, llc_agent_compact_headers($conn, false), $payload, 12.0));
     $text = llc_msg_content_to_text($resp['choices'][0]['message']['content'] ?? '');
     if (trim($text) === '') throw new RuntimeException('Compaction model returned empty content');
     return trim($text);
   }
 
-  // llama.cpp can expose real prompt-evaluation progress. Consume its SSE
+  // Supported local engines can expose real prompt-evaluation progress. Consume SSE
   // privately: only the compact checkpoint survives, while progress is mirrored
   // into the ordinary Agent activity row.
   $payload['stream'] = true;
   $payload['stream_options'] = ['include_usage'=>true];
-  $payload['return_progress'] = true;
-  $payload['sse_ping_interval'] = 1;
+  llc_apply_prompt_progress_options($payload, $backend);
   $headers = llc_agent_compact_headers($conn, true);
   $buf = '';
   $rawBody = '';
@@ -2144,8 +2178,8 @@ function llc_agent_supervisor_compact_tool_evidence(
     $activityId, 'done', 'Supervisor tool evidence compacted',
     $baseDetail . ' · ' . $fold . ' fold' . ($fold === 1 ? '' : 's')
       . ' · ' . number_format($rawBytes) . ' → ' . number_format(strlen($memory)) . ' bytes',
-    (string)$resolved['label'], ((string)$resolved['backend'] === 'llamacpp') ? 1.0 : null,
-    ((string)$resolved['backend'] === 'llamacpp') ? 'Done' : ''
+    (string)$resolved['label'], llc_backend_supports_prompt_progress((string)$resolved['backend']) ? 1.0 : null,
+    llc_backend_supports_prompt_progress((string)$resolved['backend']) ? 'Done' : ''
   );
   llc_dbg_log('agent_supervisor_tool_evidence_compacted', [
     'review'=>$reviewNo,
@@ -2209,7 +2243,7 @@ function llc_agent_supervisor_completion(array $resolved, string $systemPrompt, 
       ['role'=>'user','content'=>$userPrompt],
     ],
   ];
-  $resp = llc_http_post_json_keepalive($url, llc_agent_compact_headers($conn, false), $payload, 12.0);
+  $resp = llc_claude_is($conn) ? llc_claude_completion($conn,$payload,null,null,"llc_claude_ping") : (llc_cgpt_is($conn) ? llc_cgpt_completion($conn,$payload) : llc_http_post_json_keepalive($url, llc_agent_compact_headers($conn, false), $payload, 12.0));
   $text = llc_msg_content_to_text($resp['choices'][0]['message']['content'] ?? '');
   if (trim($text) === '') throw new RuntimeException('Supervisor model returned empty content');
   return ['text'=>trim($text), 'usage'=>is_array($resp['usage'] ?? null) ? $resp['usage'] : []];
@@ -2622,8 +2656,8 @@ function llc_agent_context_maybe_compact(
       . ($emergency ? ' · emergency override' : '')
       . ($configuredKeepRounds > 0 ? ' · next normal compact after ' . $configuredKeepRounds . ' new tool rounds' : ''),
     (string)$resolved['label'],
-    ((string)$resolved['backend'] === 'llamacpp') ? 1.0 : null,
-    ((string)$resolved['backend'] === 'llamacpp') ? 'Done' : ''
+    llc_backend_supports_prompt_progress((string)$resolved['backend']) ? 1.0 : null,
+    llc_backend_supports_prompt_progress((string)$resolved['backend']) ? 'Done' : ''
   );
   llc_dbg_log('agent_context_compacted', [
     'before_tokens'=>$beforeTokens,
@@ -5561,9 +5595,6 @@ function llc_tool_image_generate(PDO $db, string $uid, array $u, array $args, ca
 }
 
 
-
-
-
 function llc_http_post_json_keepalive(string $url, array $hdrs, array $payload, float $pingEverySec = 15.0): array {
   $ch = curl_init($url);
   curl_setopt_array($ch, [
@@ -8489,154 +8520,6 @@ $sendStatus = function(string $message, string $phase = '', string $detail = '',
 }
 
 
-
-
-/**
- * Stream an OpenAI-compatible chat/completions SSE response to the client as our own SSE events.
- * Expects caller already set Content-Type: text/event-stream etc.
- */
-function llc_stream_upstream_sse(string $url, array $hdrs, array $payload): void {
-  // Split inline <think>...</think> blocks out of normal content during streaming.
-  $inThink = false;
-  $thinkCarry = '';
-
-  $ended = false;
-  $lastPingAt = microtime(true);
-  $lastUpstreamAt = microtime(true);
-
-  $statsSent = false;
-
-  $ch = curl_init($url);
-  curl_setopt_array($ch, [
-    CURLOPT_POST => true,
-    CURLOPT_HTTPHEADER => $hdrs,
-    CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES),
-    CURLOPT_RETURNTRANSFER => false,
-    CURLOPT_HEADER => false,
-    CURLOPT_TIMEOUT => 0,
-    CURLOPT_CONNECTTIMEOUT => 20,
-  ]);
-
-  $buf = '';
-  curl_setopt($ch, CURLOPT_WRITEFUNCTION, function($ch, $data) use (&$buf, &$inThink, &$thinkCarry, &$ended, &$lastUpstreamAt, &$statsSent) {
-    if (connection_aborted()) return 0;
-    $lastUpstreamAt = microtime(true);
-    $buf .= $data;
-    while (true) {
-      $pos = strpos($buf, "\n");
-      if ($pos === false) break;
-      $line = trim(substr($buf, 0, $pos));
-      $buf = substr($buf, $pos + 1);
-
-      if ($line === '' || !str_starts_with($line, 'data:')) continue;
-      $payload = trim(substr($line, 5));
-      if ($payload === '[DONE]') {
-        if ($thinkCarry !== '') {
-          llc_sse_send(['type'=>($inThink?'reasoning':'content'),'delta'=>$thinkCarry]);
-          $thinkCarry = '';
-        }
-        if (!$ended) {
-          $ended = true;
-          llc_sse_send(['type'=>'done']);
-        }
-        continue;
-      }
-
-      $j = json_decode($payload, true);
-      if (!is_array($j)) continue;
-
-      if (!$statsSent) {
-        $stats = llc_extract_upstream_speed_stats($j);
-        if (is_array($stats)) {
-          $statsSent = true;
-          llc_sse_send($stats);
-        }
-      }
-
-      $choice0 = $j['choices'][0] ?? null;
-      $delta = (is_array($choice0) ? ($choice0['delta'] ?? null) : null);
-      $msg = (is_array($choice0) ? ($choice0['message'] ?? null) : null);
-      if (!is_array($msg)) $msg = ($j['message'] ?? null);
-
-      // Out-of-band reasoning fields (preferred)
-      if (is_array($delta)) {
-        foreach (['reasoning','reasoning_content'] as $rk) {
-          if (isset($delta[$rk]) && is_string($delta[$rk]) && $delta[$rk] !== '') {
-            llc_sse_send(['type'=>'reasoning','delta'=>$delta[$rk]]);
-          }
-        }
-      }
-      if (is_array($msg)) {
-        foreach (['reasoning','reasoning_content'] as $rk) {
-          if (isset($msg[$rk]) && is_string($msg[$rk]) && $msg[$rk] !== '') {
-            llc_sse_send(['type'=>'reasoning','delta'=>$msg[$rk]]);
-          }
-        }
-      }
-
-      // In-band content may contain <think>...</think>
-      $contentChunk = null;
-      if (is_array($delta) && isset($delta['content']) && is_string($delta['content']) && $delta['content'] !== '') {
-        $contentChunk = $delta['content'];
-      } elseif (is_array($msg) && isset($msg['content']) && is_string($msg['content']) && $msg['content'] !== '') {
-        $contentChunk = $msg['content'];
-      }
-      if (is_string($contentChunk) && $contentChunk !== '') {
-        $parts = llc_split_think_stream($contentChunk, $inThink, $thinkCarry);
-        if (!empty($parts['reasoning'])) llc_sse_send(['type'=>'reasoning','delta'=>$parts['reasoning']]);
-        if (!empty($parts['content'])) llc_sse_send(['type'=>'content','delta'=>$parts['content']]);
-      }
-    }
-    @ob_flush(); @flush();
-    return strlen($data);
-  });
-
-  $mh = curl_multi_init();
-  curl_multi_add_handle($mh, $ch);
-
-  $active = null;
-  do {
-    do {
-      $mrc = curl_multi_exec($mh, $active);
-    } while ($mrc === CURLM_CALL_MULTI_PERFORM);
-
-    $now = microtime(true);
-    if (($now - $lastPingAt) >= 15.0) {
-      llc_sse_send(['type'=>'ping']);
-      $lastPingAt = $now;
-    }
-
-    if (connection_aborted()) {
-      break;
-    }
-
-    if ($active) {
-      curl_multi_select($mh, 1.0);
-    }
-  } while ($active && $mrc === CURLM_OK);
-
-  $curlErr = curl_error($ch);
-  $curlErrNo = curl_errno($ch);
-  $httpCode = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-
-  curl_multi_remove_handle($mh, $ch);
-  curl_multi_close($mh);
-  curl_close($ch);
-
-  llc_dbg_log('stream_end', ['http'=>$httpCode,'curl_errno'=>$curlErrNo,'ended'=>$ended]);
-  if (connection_aborted()) exit;
-
-  if ($curlErrNo !== 0) llc_sse_error('Upstream error: ' . ($curlErr ?: ('cURL errno ' . $curlErrNo)));
-  if ($httpCode !== 0 && ($httpCode < 200 || $httpCode >= 300)) llc_sse_error('Upstream HTTP ' . $httpCode);
-
-  if ($thinkCarry !== '') {
-    llc_sse_send(['type'=>($inThink?'reasoning':'content'),'delta'=>$thinkCarry]);
-    $thinkCarry = '';
-  }
-  if (!$ended) llc_sse_send(['type'=>'done']);
-  exit;
-}
-
 // ---------- bootstrap ----------
 function llc_bootstrap(): void {
   $db = llc_db();
@@ -8946,6 +8829,14 @@ function llc_bootstrap(): void {
     $tmp = json_decode($models_cache_json, true);
     if (is_array($tmp)) $models_cache = $tmp;
   }
+  // Never surface cached models from personal ChatGPT connections after an
+  // administrator disables the feature, including before a manual refresh.
+  if (!llc_cgpt_enabled()) {
+    $activeConnectionIds = array_fill_keys(array_map(static fn($c)=> (string)$c['id'], $connections), true);
+    $models_cache = array_values(array_filter($models_cache, static function($m) use ($activeConnectionIds): bool {
+      return is_array($m) && isset($activeConnectionIds[(string)($m['connection_id']??'')]);
+    }));
+  }
   $models_cache_at = llc_get_setting($db, $uid, 'models_cache_at') ?? '';
   $model_capability_overrides = llc_model_capability_overrides($db, $uid);
   $rag_cfg = llc_rag_config($db);
@@ -8989,6 +8880,9 @@ function llc_bootstrap(): void {
     'web_allow_private'=>(int)$web_allow_private,
     'web_fetch_max_chars'=>(int)$web_fetch_max_chars,
     'web_tool_max_chars'=>(int)$web_tool_max_chars,
+    'auto_scroll'=>llc_user_bool_setting($db, $uid, 'auto_scroll', true) ? 1 : 0,
+    'syntax_highlighting'=>llc_user_bool_setting($db, $uid, 'syntax_highlighting', true) ? 1 : 0,
+    'highlight_user_messages'=>llc_user_bool_setting($db, $uid, 'highlight_user_messages', false) ? 1 : 0,
     'tool_simple_max_iters'=>(int)$tool_simple_max_iters_n,
     'tool_agentic_max_iters'=>(int)$tool_agentic_max_iters_n,
     'agent_activity_mode'=>(string)$agent_activity_mode,
@@ -9095,8 +8989,6 @@ function llc_bootstrap(): void {
     'models_cached_at'=>$models_cache_at
   ]);
 }
-
-
 
 
 function llc_openai_image_model_id_looks_capable(string $id): bool {
@@ -9390,6 +9282,18 @@ function llc_settings_save(): void {
   }
   if (array_key_exists('system_prompt', $j)) {
     llc_set_setting($db, $uid, 'system_prompt', (string)($j['system_prompt'] ?? ''));
+  }
+  if (array_key_exists('auto_scroll', $j)) {
+    $v = ((int)($j['auto_scroll'] ?? 1) !== 0) ? '1' : '0';
+    llc_set_setting($db, $uid, 'auto_scroll', $v);
+  }
+  if (array_key_exists('syntax_highlighting', $j)) {
+    $v = ((int)($j['syntax_highlighting'] ?? 1) !== 0) ? '1' : '0';
+    llc_set_setting($db, $uid, 'syntax_highlighting', $v);
+  }
+  if (array_key_exists('highlight_user_messages', $j)) {
+    $v = ((int)($j['highlight_user_messages'] ?? 0) !== 0) ? '1' : '0';
+    llc_set_setting($db, $uid, 'highlight_user_messages', $v);
   }
   if (array_key_exists('agent_compact_above_tokens', $j)) {
     $v = llc_normalize_agent_compact_above_tokens($j['agent_compact_above_tokens'] ?? 100000, 100000);
@@ -9932,47 +9836,6 @@ function llc_models(): void {
 }
 
 
-function llc_model_input_modalities_from_metadata(array $model): ?array {
-  $candidates = [];
-  if (is_array($model['architecture'] ?? null) && array_key_exists('input_modalities', $model['architecture'])) {
-    $candidates[] = $model['architecture']['input_modalities'];
-  }
-  if (array_key_exists('input_modalities', $model)) $candidates[] = $model['input_modalities'];
-  if (is_array($model['modalities'] ?? null) && array_key_exists('input', $model['modalities'])) {
-    $candidates[] = $model['modalities']['input'];
-  }
-  foreach ($candidates as $candidate) {
-    if (!is_array($candidate)) continue;
-    $out = [];
-    foreach ($candidate as $v) {
-      $m = strtolower(trim((string)$v));
-      if ($m !== '') $out[$m] = true;
-    }
-    if ($out) return array_keys($out);
-  }
-  return null;
-}
-
-function llc_model_capabilities_from_metadata(array $model, string $source = 'models'): array {
-  $mods = llc_model_input_modalities_from_metadata($model);
-  if (is_array($mods)) {
-    return [
-      'input_modalities'=>$mods,
-      'image'=>in_array('image', $mods, true),
-      'source'=>$source,
-    ];
-  }
-  $modalities = is_array($model['modalities'] ?? null) ? $model['modalities'] : [];
-  if (array_key_exists('vision', $modalities) && is_bool($modalities['vision'])) {
-    return [
-      'input_modalities'=>$modalities['vision'] ? ['text','image'] : ['text'],
-      'image'=>(bool)$modalities['vision'],
-      'source'=>$source,
-    ];
-  }
-  return ['input_modalities'=>[], 'image'=>null, 'source'=>'unknown'];
-}
-
 function llc_model_capability_overrides(PDO $db, string $uid): array {
   $raw = (string)(llc_get_setting($db, $uid, 'model_capability_overrides_json') ?? '{}');
   $j = json_decode($raw, true);
@@ -10031,341 +9894,6 @@ function llc_model_backend_type_for_request(PDO $db, string $uid, string $connec
     return '';
   }
   return '';
-}
-
-function llc_model_image_error_looks_unsupported(string $message): bool {
-  $m = strtolower($message);
-  foreach ([
-    'image input is not supported', 'image input not supported', 'image inputs are not supported',
-    'image inputs not supported', 'images are not supported', 'vision is not supported',
-    'vision not supported', 'does not support vision', 'multimodal is not supported',
-    'multimodal not supported', 'does not support multimodal', 'image_url is not supported',
-    'image_url not supported', 'image_url is only supported', 'image_url only supported',
-    'only text input', 'only text inputs', 'unsupported content type: image',
-    'invalid content type: image', 'unsupported image content', 'does not support image',
-    'does not support images', 'no endpoints found that support image input',
-    'no endpoint found that supports image input', 'no endpoints support image input'
-  ] as $needle) {
-    if (str_contains($m, $needle)) return true;
-  }
-  return false;
-}
-
-/**
- * Some OpenAI-compatible backends validate the model-generated function
- * arguments themselves and abort the whole HTTP request when the model emits
- * malformed JSON. That is a model-output error, not a fatal transport error:
- * the agent loop can give the failure back to the model and let it retry.
- */
-function llc_model_tool_argument_error_looks_recoverable(string $message): bool {
-  $m = strtolower($message);
-
-  foreach ([
-    'failed to parse tool call arguments as json',
-    'failed to parse tool arguments as json',
-    'invalid json tool arguments',
-    'invalid tool call arguments json',
-    'malformed json tool arguments',
-  ] as $needle) {
-    if (str_contains($m, $needle)) return true;
-  }
-
-  $mentionsToolCall = str_contains($m, 'tool call') || str_contains($m, 'tool_call') || str_contains($m, 'function call');
-  $mentionsArguments = str_contains($m, 'argument');
-  $mentionsJson = str_contains($m, 'json');
-  $mentionsParseFailure = str_contains($m, 'parse error') || str_contains($m, 'failed to parse') ||
-    str_contains($m, 'syntax error') || str_contains($m, 'invalid json') || str_contains($m, 'invalid literal');
-
-  return $mentionsToolCall && $mentionsArguments && $mentionsJson && $mentionsParseFailure;
-}
-
-function llc_model_probe_llamacpp_models(string $base, array $headers, string $modelId): ?array {
-  static $cache = [];
-  $root = llc_llamacpp_native_root($base);
-  if ($root === '') return null;
-  $cacheKey = $root . '|' . hash('sha256', implode("\n", $headers));
-  if (!array_key_exists($cacheKey, $cache)) {
-    $cache[$cacheKey] = [];
-    $ch = curl_init($root . '/models');
-    curl_setopt_array($ch, [
-      CURLOPT_HTTPGET=>true, CURLOPT_HTTPHEADER=>$headers, CURLOPT_RETURNTRANSFER=>true,
-      CURLOPT_CONNECTTIMEOUT=>1, CURLOPT_TIMEOUT=>3,
-    ]);
-    $resp = curl_exec($ch);
-    $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-    curl_close($ch);
-    if (is_string($resp) && $code >= 200 && $code < 300) {
-      $j = json_decode($resp, true);
-      if (is_array($j)) {
-        $items = is_array($j['models'] ?? null) ? $j['models'] : (is_array($j['data'] ?? null) ? $j['data'] : []);
-        foreach ($items as $item) {
-          if (!is_array($item)) continue;
-          $id = (string)($item['id'] ?? $item['model'] ?? $item['name'] ?? '');
-          if ($id === '') continue;
-          $cap = llc_model_capabilities_from_metadata($item, 'llama.cpp:/models');
-          if ($cap['image'] !== null) $cache[$cacheKey][$id] = $cap;
-        }
-      }
-    }
-  }
-  return is_array($cache[$cacheKey][$modelId] ?? null) ? $cache[$cacheKey][$modelId] : null;
-}
-
-function llc_model_probe_llamacpp_props_json(string $base, array $headers, string $modelId): ?array {
-  static $cache = [];
-  $root = llc_llamacpp_native_root($base);
-  if ($root === '') return null;
-  $cacheKey = $root . '|' . hash('sha256', implode("\n", $headers)) . '|' . $modelId;
-  if (array_key_exists($cacheKey, $cache)) return is_array($cache[$cacheKey]) ? $cache[$cacheKey] : null;
-
-  $url = $root . '/props?model=' . rawurlencode($modelId) . '&autoload=false';
-  $ch = curl_init($url);
-  curl_setopt_array($ch, [
-    CURLOPT_HTTPGET=>true,
-    CURLOPT_HTTPHEADER=>$headers,
-    CURLOPT_RETURNTRANSFER=>true,
-    CURLOPT_CONNECTTIMEOUT=>1,
-    CURLOPT_TIMEOUT=>3,
-  ]);
-  $resp = curl_exec($ch);
-  $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-  curl_close($ch);
-  if (!is_string($resp) || $code < 200 || $code >= 300) {
-    $cache[$cacheKey] = false;
-    return null;
-  }
-  $j = json_decode($resp, true);
-  if (!is_array($j)) {
-    $cache[$cacheKey] = false;
-    return null;
-  }
-  $cache[$cacheKey] = $j;
-  return $j;
-}
-
-function llc_model_probe_llamacpp_props(string $base, array $headers, string $modelId): ?array {
-  $j = llc_model_probe_llamacpp_props_json($base, $headers, $modelId);
-  if (!is_array($j)) return null;
-  $cap = llc_model_capabilities_from_metadata($j, 'llama.cpp:/props');
-  return $cap['image'] === null ? null : $cap;
-}
-
-function llc_model_probe_llamacpp_context(string $base, array $headers, string $modelId): ?int {
-  $j = llc_model_probe_llamacpp_props_json($base, $headers, $modelId);
-  if (!is_array($j)) return null;
-  $settings = is_array($j['default_generation_settings'] ?? null) ? $j['default_generation_settings'] : null;
-  $raw = $settings['n_ctx'] ?? null;
-  if (!is_numeric($raw)) return null;
-  $n = (int)$raw;
-  return $n > 0 ? $n : null;
-}
-
-function llc_collect_models(PDO $db, array $u): array {
-  $uid = (string)($u['id'] ?? '');
-  // Internal call: we must keep global connection secrets available so the server
-  // can query remote /models even for inherited users.
-  $cons0 = llc_connections_for_user($db, $u, true, true);
-  // Dedup connections defensively (superadmins can otherwise see the same row twice).
-  $cons = [];
-  $seenC = [];
-  foreach ($cons0 as $c) {
-    $cid = (string)($c['id'] ?? '');
-    if ($cid === '' || isset($seenC[$cid])) continue;
-    $seenC[$cid] = true;
-    $cons[] = $c;
-  }
-  $models = [];
-  $errors = [];
-
-  $reqs = [];
-  foreach ($cons as $c) {
-    if ((int)($c['enabled'] ?? 1) !== 1) continue;
-    $cid = (string)($c['id'] ?? '');
-    if ($cid === '') continue;
-    $label = trim((string)($c['label'] ?? ''));
-    if ($label === '') $label = $cid;
-    $base = llc_norm_base((string)($c['base_url'] ?? ''));
-    if ($base === '') continue;
-
-    // In some environments, the connection list may be returned without secrets
-    // even for internal callers. Resolve the full row (with secrets) defensively.
-    $key0 = trim((string)($c['api_key'] ?? ''));
-    $hdr0 = trim((string)($c['headers'] ?? ''));
-    if ($key0 === '' && $hdr0 === '') {
-      $full = llc_conn_resolve($db, $u, $cid);
-      if (is_array($full)) $c = $full;
-    }
-
-    $url = $base . '/models';
-    $hdrs = ['Accept: application/json'];
-    $key = (string)($c['api_key'] ?? '');
-    if (trim($key) !== '') $hdrs[] = 'Authorization: Bearer ' . $key;
-    if (!empty($c['headers'])) $hdrs = array_merge($hdrs, llc_custom_headers((string)$c['headers']));
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-      CURLOPT_HTTPGET => true,
-      CURLOPT_HTTPHEADER => $hdrs,
-      CURLOPT_RETURNTRANSFER => true,
-      CURLOPT_CONNECTTIMEOUT => 2,
-      CURLOPT_TIMEOUT => 5,
-    ]);
-
-    $reqs[] = [
-      'cid' => $cid,
-      'label' => $label,
-      'prefix' => trim((string)($c['prefix'] ?? '')),
-      'base' => $base,
-      'headers' => $hdrs,
-      'readonly' => (int)($c['readonly'] ?? 0),
-      'ch' => $ch
-    ];
-  }
-
-  // Query all enabled connections concurrently; overall wall-clock stays low even if one is offline.
-  if (!empty($reqs)) {
-    $mh = curl_multi_init();
-    foreach ($reqs as $r) curl_multi_add_handle($mh, $r['ch']);
-
-    $start = microtime(true);
-    $active = null;
-    $mrc = CURLM_OK;
-
-    // Allow more time for multiple endpoints without stalling the UI forever.
-    // (Still bounded; individual handles already have CURLOPT_TIMEOUT.)
-    $maxWall = 9.5;
-
-    // Prime.
-    do {
-      $mrc = curl_multi_exec($mh, $active);
-    } while ($mrc === CURLM_CALL_MULTI_PERFORM);
-
-    while ($active && $mrc === CURLM_OK) {
-      if ((microtime(true) - $start) >= $maxWall) break;
-
-      $rc = curl_multi_select($mh, 0.5);
-      // curl_multi_select may return -1 spuriously; avoid a tight loop.
-      if ($rc === -1) usleep(100000);
-
-      do {
-        $mrc = curl_multi_exec($mh, $active);
-      } while ($mrc === CURLM_CALL_MULTI_PERFORM);
-    }
-
-    foreach ($reqs as $r) {
-      $ch = $r['ch'];
-      $resp = curl_multi_getcontent($ch);
-      $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-      $err  = curl_error($ch);
-      $errno = curl_errno($ch);
-
-      curl_multi_remove_handle($mh, $ch);
-      curl_close($ch);
-
-      if (!is_string($resp) || $code < 200 || $code >= 300) {
-        $msg = $err ?: (($errno === CURLE_OPERATION_TIMEDOUT) ? 'Timeout' : ('HTTP ' . $code));
-        $errors[] = ['connection_id'=>$r['cid'],'label'=>$r['label'],'error'=>$msg];
-        continue;
-      }
-
-      $j = json_decode($resp, true);
-      if (!is_array($j) || !isset($j['data']) || !is_array($j['data'])) {
-        $errors[] = ['connection_id'=>$r['cid'],'label'=>$r['label'],'error'=>'Invalid /models response'];
-        continue;
-      }
-
-      foreach ($j['data'] as $it) {
-        if (!is_array($it) || !isset($it['id'])) continue;
-        $mid = (string)$it['id'];
-        if ($mid === '') continue;
-        $display = ($r['prefix'] !== '') ? ($r['prefix'] . '.' . $mid) : $mid;
-        $capabilities = llc_model_capabilities_from_metadata($it, 'models');
-        $modelOwner = strtolower(trim((string)($it['owned_by'] ?? '')));
-        $looksLikeLlamaCpp = ($modelOwner === 'llamacpp') || ($modelOwner === 'llama.cpp') ||
-          ($modelOwner === 'llama-cpp') || (str_contains($modelOwner, 'llama') && str_contains($modelOwner, 'cpp'));
-
-        // For OpenRouter and other OpenAI-compatible providers, /models is the
-        // source of truth for the advertised maximum context window. For
-        // llama.cpp deliberately does not use a /models context value here:
-        // the UI requests the effective runtime n_ctx from /props instead.
-        $contextWindow = null;
-        if (!$looksLikeLlamaCpp && is_numeric($it['context_length'] ?? null)) {
-          $ctx = (int)$it['context_length'];
-          if ($ctx > 0) $contextWindow = $ctx;
-        }
-
-        if ($capabilities['image'] === null && $looksLikeLlamaCpp) {
-          $probed = llc_model_probe_llamacpp_models((string)($r['base'] ?? ''), (array)($r['headers'] ?? []), $mid);
-          if (!is_array($probed)) $probed = llc_model_probe_llamacpp_props((string)($r['base'] ?? ''), (array)($r['headers'] ?? []), $mid);
-          if (is_array($probed)) $capabilities = $probed;
-        }
-        $management = null;
-        $statusObj = is_array($it['status'] ?? null) ? $it['status'] : null;
-        $statusValue = strtolower(trim((string)($statusObj['value'] ?? '')));
-        $routerStates = ['unloaded','loading','loaded','sleeping','downloading','failed'];
-        if ($looksLikeLlamaCpp && is_array($statusObj) && in_array($statusValue, $routerStates, true)) {
-          $safeStatus = ['value'=>$statusValue];
-          if (array_key_exists('failed', $statusObj)) $safeStatus['failed'] = (bool)$statusObj['failed'];
-          if (array_key_exists('exit_code', $statusObj) && is_numeric($statusObj['exit_code'])) $safeStatus['exit_code'] = (int)$statusObj['exit_code'];
-          // Only expose the small loading-progress subset the UI needs. Router
-          // status objects can contain additional implementation details (for
-          // example download metadata or local paths) that do not belong in the browser.
-          if ($statusValue === 'loading' && is_array($statusObj['progress'] ?? null)) {
-            $p = $statusObj['progress'];
-            $stages = [];
-            if (is_array($p['stages'] ?? null)) {
-              foreach (array_slice($p['stages'], 0, 16) as $stage) {
-                $stage = trim((string)$stage);
-                if ($stage !== '') $stages[] = $stage;
-              }
-            }
-            $safeStatus['progress'] = [
-              'stages'=>$stages,
-              'current'=>trim((string)($p['current'] ?? '')),
-              'value'=>is_numeric($p['value'] ?? null) ? max(0.0, min(1.0, (float)$p['value'])) : null,
-            ];
-          }
-          $management = [
-            'type'=>'llamacpp_router',
-            'status'=>$safeStatus,
-            'can_unload'=>((int)($r['readonly'] ?? 0) === 0) ? 1 : 0,
-          ];
-        }
-        $models[] = [
-          'key' => $r['cid'] . '::' . $mid,
-          'id' => $mid,
-          'label' => $display,
-          'connection_id' => $r['cid'],
-          'connection_label' => $r['label'],
-          'connection_prefix' => $r['prefix'],
-          'capabilities' => $capabilities,
-          'backend' => $looksLikeLlamaCpp ? ['type'=>'llamacpp'] : null,
-          'context_window' => $contextWindow,
-          'management' => $management,
-        ];
-      }
-    }
-
-    curl_multi_close($mh);
-  }
-
-  // Stable sort: group by connection label then model id
-  usort($models, function($a,$b){
-    $ca = (string)($a['connection_label'] ?? '');
-    $cb = (string)($b['connection_label'] ?? '');
-    if ($ca !== $cb) return strcasecmp($ca,$cb);
-    return strcasecmp((string)$a['id'], (string)$b['id']);
-  });
-
-  // Dedup exact keys only
-  $seen=[]; $out=[];
-  foreach ($models as $m){
-    $k=(string)($m['key']??'');
-    if ($k==='' || isset($seen[$k])) continue;
-    $seen[$k]=true; $out[]=$m;
-  }
-
-  return ['models'=>$out,'errors'=>$errors];
 }
 
 
@@ -10477,6 +10005,9 @@ function llc_chat_get(): void {
   $row = $st->fetch();
   if (!$row) llc_json(['error'=>'Chat not found'], 404);
 
+  // Never turn corrupt stored JSON into an empty editable chat.
+  $messages = json_decode((string)$row['messages_json'], true, 512, JSON_THROW_ON_ERROR);
+  if (!is_array($messages) || !array_is_list($messages)) throw new RuntimeException('Invalid stored chat history');
   llc_json(['chat'=>[
     'id'=>$row['id'],
     'title'=>$row['title'],
@@ -10484,7 +10015,7 @@ function llc_chat_get(): void {
     'folder_id'=>$row['folder_id'],
     'connection_id'=>$row['connection_id'] ?? '',
     'model'=>$row['model'],
-    'messages'=>json_decode($row['messages_json'], true) ?: [],
+    'messages'=>$messages,
     'meta'=>json_decode($row['meta_json'], true) ?: [],
     'created_at'=>(int)$row['created_at'],
     'updated_at'=>(int)$row['updated_at'],
@@ -10510,10 +10041,10 @@ function llc_chat_save(): void {
   if ($connection_id !== null) {
     if (!llc_conn_accessible($db, $u, (string)$connection_id)) $connection_id = null;
   }
-  $messages = $j['messages'] ?? [];
+  $messages = llc_require($j, 'messages');
   $meta = $j['meta'] ?? [];
 
-  if (!is_array($messages)) throw new RuntimeException('messages must be array');
+  if (!is_array($messages) || !array_is_list($messages)) throw new RuntimeException('messages must be a list');
   if (!is_array($meta)) $meta = [];
   $messages = llc_agent_activity_sanitize_messages($messages);
 
@@ -10532,11 +10063,16 @@ function llc_chat_save(): void {
     if (!llc_conn_accessible($db, $u, (string)$connection_id)) throw new RuntimeException('Connection not found');
   }
 
+  // Encode before touching the database. json_encode(false) must never be
+  // written as an empty messages_json value, even for malformed UTF-8.
+  $flags = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR;
+  $messagesJson = json_encode($messages, $flags);
+  $metaJson = json_encode($meta, $flags);
   $st = $db->prepare("UPDATE chats SET title=?, preview=?, folder_id=?, connection_id=?, model=?, messages_json=?, meta_json=?, updated_at=? WHERE id=? AND user_id=?");
   $st->execute([
     $title, $preview, $folder_id, $connection_id, $model,
-    json_encode($messages, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES),
-    json_encode($meta, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES),
+    $messagesJson,
+    $metaJson,
     llc_now(), $id, $uid
   ]);
   llc_json(['ok'=>true]);
@@ -10706,7 +10242,7 @@ function llc_chat_auto_rename(): void {
     ],
   ];
 
-  $resp = llc_http_post_json($url, $hdrs, $payload, 0, 20);
+  $resp = llc_claude_is($conn) ? llc_claude_completion($conn,$payload) : (llc_cgpt_is($conn) ? llc_cgpt_completion($conn,$payload) : llc_http_post_json($url, $hdrs, $payload, 0, 20));
   $title = (string)($resp['choices'][0]['message']['content'] ?? '');
   $title = trim($title);
   $title = preg_replace('/\s+/', ' ', (string)$title);
@@ -11141,7 +10677,7 @@ if ($storyOpt === 4) { $storyLabel = '2000–3500 words'; $storyAbout = 'Between
   ];
 
   // No hard timeout: large chats can take a long time.
-  $resp = llc_http_post_json($url, $hdrs, $payload, 0, 20);
+  $resp = llc_claude_is($conn) ? llc_claude_completion($conn,$payload) : (llc_cgpt_is($conn) ? llc_cgpt_completion($conn,$payload) : llc_http_post_json($url, $hdrs, $payload, 0, 20));
   $memory = (string)($resp['choices'][0]['message']['content'] ?? '');
   $memory = trim($memory);
   if ($memory === '') throw new RuntimeException('Compression produced empty result');
@@ -11460,7 +10996,7 @@ if ($storyOpt === 4) { $storyLabel = '2000–3500 words'; $storyAbout = 'Between
 
     llc_sse_send(['type'=>'status','message'=>'Calling model to compress…']);
     // Keepalive pings during the long upstream request.
-    $resp = llc_http_post_json_keepalive($url, $hdrs, $payload, 15.0);
+    $resp = llc_claude_is($conn) ? llc_claude_completion($conn,$payload,null,null,"llc_claude_ping") : (llc_cgpt_is($conn) ? llc_cgpt_completion($conn,$payload) : llc_http_post_json_keepalive($url, $hdrs, $payload, 15.0));
 
     $memory = (string)($resp['choices'][0]['message']['content'] ?? '');
     $memory = trim($memory);
@@ -11532,8 +11068,6 @@ if ($storyOpt === 4) { $storyLabel = '2000–3500 words'; $storyAbout = 'Between
     exit;
   }
 }
-
-
 
 
 function llc_chat_export(): void {
@@ -12352,6 +11886,7 @@ function llc_model_context(): void {
 
   $conn = llc_conn_resolve($db, $u, $connId);
   if (!is_array($conn)) llc_json(['error'=>'Connection not found'], 404);
+  if (llc_cgpt_is($conn) || llc_claude_is($conn)) llc_json(['context_window'=>null]);
 
   $base = llc_norm_base((string)($conn['base_url'] ?? ''));
   if ($base === '') llc_json(['context_window'=>null]);
@@ -12637,6 +12172,137 @@ function llc_model_events(): void {
   exit;
 }
 
+
+// Backwards-compatible import for users who already have an export. Always personal,
+// including for superadmins. The profile is NEVER returned through conn_list.
+function llc_chatgpt_import(): void {
+  if (!llc_cgpt_enabled()) llc_json(['error'=>'ChatGPT connections disabled'],403);
+  $db=llc_db(); $u=llc_require_user($db); $uid=(string)$u['id'];
+  if (!llc_can_manage_own_connections($db,$u) && !llc_is_superadmin_user($u)) llc_json(['error'=>'Forbidden'],403);
+  $https=(!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off');
+  $host=(string)($_SERVER['HTTP_HOST']??'');
+  $remote=(string)($_SERVER['REMOTE_ADDR']??'');
+  $isLocal=in_array($remote,['127.0.0.1','::1'],true) && (bool)preg_match('/^(127\.0\.0\.1|localhost)(:[0-9]+)?$/i',$host);
+  if (!$https && !$isLocal) llc_json(['error'=>'Import OAuth credentials only over HTTPS or localhost'],403);
+  if ((int)($_SERVER['CONTENT_LENGTH']??0)>32768) llc_json(['error'=>'Profile too large'],413);
+  $j=llc_read_json();
+  $profile=$j['profile']??null;
+  if (!is_array($profile)) llc_json(['error'=>'Invalid OAuth profile'],400);
+  try { $profile=llc_cgpt_profile_validate($profile); }
+  catch (Throwable $e) { llc_json(['error'=>$e->getMessage()],400); }
+  $saved=llc_cgpt_store_profile($db, $uid, $profile);
+  llc_json(['ok'=>true]+$saved);
+}
+
+function llc_cgpt_store_profile(PDO $db, string $uid, array $profile): array {
+  $id='chatgpt_'.substr(hash('sha256',$uid.'|'.$profile['client_id'].'|'.$profile['subject']),0,24);
+  $label='ChatGPT'.(empty($profile['email'])?'':' ('.$profile['email'].')');
+  $now=time();
+  $db->beginTransaction();
+  try {
+    $st=$db->prepare("INSERT INTO connections (id,user_id,label,prefix,base_url,enabled,api_key,headers,notes,created_at,updated_at,connection_type)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET label=excluded.label,enabled=1,updated_at=excluded.updated_at
+      WHERE connections.user_id=excluded.user_id AND connections.connection_type='chatgpt'");
+    $st->execute([$id,$uid,$label,'ChatGPT',LLC_CGPT_RESOURCE,1,'',null,'ChatGPT subscription; personal OAuth credential',$now,$now,'chatgpt']);
+    if ($st->rowCount()===0) throw new RuntimeException('Connection ID collision');
+    $st=$db->prepare("INSERT INTO chatgpt_credentials(connection_id,user_id,credentials_json,updated_at) VALUES (?,?,?,?)
+      ON CONFLICT(connection_id) DO UPDATE SET credentials_json=excluded.credentials_json,updated_at=excluded.updated_at
+      WHERE chatgpt_credentials.user_id=excluded.user_id");
+    $st->execute([$id,$uid,llc_cgpt_encrypt($profile),$now]);
+    $db->commit();
+    $selected=(string)(llc_get_setting($db,$uid,'selected_connection_id')??'');
+    if ($selected==='') llc_set_setting($db,$uid,'selected_connection_id',$id);
+  } catch (Throwable $e) {
+    if ($db->inTransaction()) $db->rollBack(); throw $e;
+  }
+  return ['id'=>$id,'label'=>$label];
+}
+
+// ---------- Claude Code CLI (shared server connection) ----------
+function llc_claude_status_action(): void {
+  $db=llc_db(); $u=llc_require_user($db);
+  if (!llc_is_superadmin_user($u)) llc_json(['error'=>'Forbidden'],403);
+  llc_json(llc_claude_status());
+}
+function llc_claude_login_require_post(): void {
+  if (($_SERVER['REQUEST_METHOD']??'')!=='POST' || !str_starts_with(strtolower((string)($_SERVER['CONTENT_TYPE']??'')),'application/json')) llc_json(['error'=>'JSON POST required'],405);
+  if (($_SERVER['HTTP_SEC_FETCH_SITE']??'')==='cross-site') llc_json(['error'=>'Forbidden'],403);
+}
+function llc_claude_login_action(): void {
+  llc_claude_login_require_post();
+  $u=llc_require_superadmin(llc_db());
+  $status=llc_claude_status();
+  if (!$status['installed'] || !$status['profile_ready']) llc_json(['error'=>$status['message']],400);
+  if ($status['signed_in']) llc_json(['error'=>'Claude Code is already signed in. Refresh status.'],409);
+  @ignore_user_abort(true); @set_time_limit(0);
+  @ini_set('zlib.output_compression','0'); @ini_set('output_buffering','off');
+  if (function_exists('apache_setenv')) @apache_setenv('no-gzip','1');
+  header('Content-Type: text/event-stream; charset=utf-8');
+  header('Cache-Control: no-store, no-cache'); header('X-Accel-Buffering: no');
+  header('Referrer-Policy: no-referrer');
+  while (ob_get_level()>0) { if (!@ob_end_flush()) break; }
+  @ob_implicit_flush(true);
+  llc_sse_send(['type'=>'ping']);
+  try { llc_claude_login_run((string)$u['id'],'llc_sse_send',static fn()=>connection_aborted()!==0); }
+  catch (Throwable $e) {
+    // Never log raw CLI output or user-supplied authorization codes.
+    llc_claude_debug('login_error',['exception'=>get_class($e),'cancelled'=>connection_aborted()!==0]);
+    if (!connection_aborted()) llc_sse_send(['type'=>'error','error'=>$e->getMessage()]);
+  }
+}
+function llc_claude_login_code_action(): void {
+  llc_claude_login_require_post(); $u=llc_require_superadmin(llc_db()); $j=llc_read_json();
+  if (!is_string($j['login_id']??null) || !is_string($j['code']??null)) llc_json(['error'=>'Invalid login request'],400);
+  try { llc_claude_login_relay((string)$u['id'],$j['login_id'],trim($j['code'])); }
+  catch (Throwable $e) { llc_json(['error'=>$e->getMessage()],400); }
+  llc_json(['ok'=>true]);
+}
+function llc_claude_test_action(): void {
+  $db=llc_db(); $u=llc_require_user($db);
+  if (!llc_is_superadmin_user($u)) llc_json(['error'=>'Forbidden'],403);
+  $st=llc_claude_status();
+  if (!$st['compatible'] || !$st['signed_in']) llc_json(['error'=>$st['message']],400);
+  $conn=['connection_type'=>'claude','enabled'=>1,'_cli_test'=>true];
+  $model=llc_claude_model_ids()[0]??'';
+  try {
+    $r=llc_claude_completion($conn,['model'=>$model,'messages'=>[['role'=>'user','content'=>'Reply with exactly LLC_OK.']]]);
+    if (trim((string)$r['choices'][0]['message']['content'])!=='LLC_OK') throw new RuntimeException('Unexpected Claude test response.');
+    llc_json(['ok'=>true,'model'=>$model]);
+  } catch(Throwable $e) { llc_json(['error'=>$e->getMessage()],400); }
+}
+function llc_claude_connect_action(): void {
+  $db=llc_db(); $u=llc_require_user($db);
+  if (!llc_is_superadmin_user($u)) llc_json(['error'=>'Forbidden'],403);
+  $status=llc_claude_status();
+  if (!$status['compatible'] || !$status['signed_in']) llc_json(['error'=>$status['message']],400);
+  $uid=(string)$u['id']; $now=time();
+  // Publishing is explicit. Never automatically share legacy private connections.
+  $db->exec('BEGIN IMMEDIATE');
+  try {
+    $existing=$db->query("SELECT id FROM global_connections WHERE connection_type='claude' ORDER BY created_at,id LIMIT 1")->fetchColumn();
+    $legacy=$db->prepare("SELECT id FROM connections WHERE user_id=? AND connection_type='claude' ORDER BY created_at,id LIMIT 1");
+    $legacy->execute([$uid]); $old=$legacy->fetchColumn();
+    $id=$existing!==false?(string)$existing:($old!==false?(string)$old:'claude_cli_global');
+    if ($existing===false) {
+      $check=$db->prepare("SELECT 1 FROM connections WHERE id=? AND NOT (user_id=? AND connection_type='claude')");
+      $check->execute([$id,$uid]);
+      if ($check->fetchColumn()) throw new RuntimeException('Connection ID collision');
+    }
+    $st=$db->prepare("INSERT INTO global_connections (id,label,prefix,base_url,enabled,api_key,headers,notes,created_at,updated_at,connection_type)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET enabled=1,updated_at=excluded.updated_at
+      WHERE global_connections.connection_type='claude'");
+    $st->execute([$id,'Claude Code CLI','Claude','claude-cli://local',1,'',null,'Shared server-side CLI; tools managed by LLC',$now,$now,'claude']);
+    if ($st->rowCount()===0) throw new RuntimeException('Connection ID collision');
+    if ($old!==false && $id===(string)$old) {
+      $del=$db->prepare("DELETE FROM connections WHERE id=? AND user_id=? AND connection_type='claude'");
+      $del->execute([$id,$uid]);
+    }
+    $db->exec('COMMIT');
+  } catch (Throwable $e) { $db->exec('ROLLBACK'); llc_json(['error'=>$e->getMessage()],409); }
+  if ((llc_get_setting($db,$uid,'selected_connection_id')??'')==='') llc_set_setting($db,$uid,'selected_connection_id',$id);
+  llc_json(['ok'=>true,'id'=>$id]);
+}
+
 // ---------- connections ----------
 function llc_conn_list(): void {
   $db = llc_db();
@@ -12666,6 +12332,9 @@ function llc_conn_list(): void {
     'selected_connection_id'=>$selected,
     'can_create_connections'=> (llc_can_manage_own_connections($db, $u) || llc_is_superadmin_user($u)) ? 1 : 0,
     'inherit_global_connections'=> llc_inherit_global_connections($db, $u) ? 1 : 0,
+    'claude_available'=>llc_is_superadmin_user($u),
+    'chatgpt_enabled'=>llc_cgpt_enabled(),
+    'chatgpt_callback_port'=>llc_cgpt_enabled() ? llc_cgpt_callback_port() : null,
   ]);
 }
 
@@ -12678,6 +12347,7 @@ function llc_conn_save(): void {
   $j = llc_read_json();
 
   $id = trim((string)llc_require($j,'id'));
+  if (str_starts_with($id,'claude_cli_')) llc_json(['error'=>'Reserved Claude CLI connection ID'],403);
   $label = trim((string)llc_require($j,'label'));
   $prefix = trim((string)($j['prefix'] ?? ''));
   $base_url = llc_norm_base((string)llc_require($j,'base_url'));
@@ -12688,7 +12358,14 @@ function llc_conn_save(): void {
   $notes = (string)($j['notes'] ?? '');
 
   $now = time();
-
+  $check = $db->prepare('SELECT connection_type,user_id FROM connections WHERE id=? LIMIT 1');
+  $check->execute([$id]); $existing=$check->fetch(PDO::FETCH_ASSOC);
+  if (is_array($existing) && (in_array(($existing['connection_type'] ?? ''),['chatgpt','claude'],true) || (string)$existing['user_id'] !== $uid)) {
+    llc_json(['error'=>'Connection ID belongs to another user or a personal CLI/subscription connection'],403);
+  }
+  $checkGlobal=$db->prepare("SELECT connection_type FROM global_connections WHERE id=?");
+  $checkGlobal->execute([$id]); $globalType=$checkGlobal->fetchColumn();
+  if ($globalType==='claude') llc_json(['error'=>'Use Claude CLI connection management'],403);
   // Superadmins edit the shared global table.
   if (llc_is_superadmin_user($u)) {
     $st = $db->prepare("
@@ -12737,8 +12414,6 @@ function llc_conn_save(): void {
 }
 
 
-
-
 function llc_conn_delete(): void {
   $db = llc_db();
   $u = llc_require_user($db);
@@ -12766,7 +12441,7 @@ function llc_conn_delete(): void {
   }
 
   // Otherwise it's an own connection.
-  if (!llc_can_manage_own_connections($db, $u)) llc_json(['error'=>'Forbidden'], 403);
+  if (!llc_can_manage_own_connections($db, $u) && !llc_is_superadmin_user($u)) llc_json(['error'=>'Forbidden'], 403);
 
   $st0 = $db->prepare("SELECT 1 FROM connections WHERE id=? AND user_id=?");
   $st0->execute([$id, $uid]);
@@ -12781,8 +12456,6 @@ function llc_conn_delete(): void {
   }
   llc_json(['ok'=>true]);
 }
-
-
 
 
 function llc_conn_set_enabled(): void {
@@ -12807,7 +12480,7 @@ function llc_conn_set_enabled(): void {
     $st = $db->prepare("UPDATE global_connections SET enabled=?, updated_at=? WHERE id=?");
     $st->execute([$enabled, $now, $id]);
   } else {
-    if (!llc_can_manage_own_connections($db, $u)) llc_json(['error'=>'Forbidden'], 403);
+    if (!llc_can_manage_own_connections($db, $u) && !llc_is_superadmin_user($u)) llc_json(['error'=>'Forbidden'], 403);
 
     $st0 = $db->prepare("SELECT 1 FROM connections WHERE id=? AND user_id=?");
     $st0->execute([$id, $uid]);
@@ -12868,6 +12541,8 @@ function llc_conn_test(): void {
       $row = $st->fetch();
     }
     if (is_array($row)) {
+      if (llc_claude_is($row)) llc_json(['error'=>'Use Claude CLI status instead of API-key test'],400);
+      if (llc_cgpt_is($row)) llc_json(['error'=>'Use ChatGPT connection status instead of API-key test'],400);
       if ($base_url === '') $base_url = (string)($row['base_url'] ?? '');
       if ($api_key === '')  $api_key  = (string)($row['api_key'] ?? '');
       if (trim($headersRaw) === '') $headersRaw = (string)($row['headers'] ?? '');
@@ -13039,8 +12714,6 @@ function llc_conn_test(): void {
     'warnings'=>$warnings,
   ], 200);
 }
-
-
 
 
 // ---------- files ----------
@@ -15795,44 +15468,7 @@ function llc_messages_single_front_system(array $messages, string $extraSystem =
   return $out;
 }
 
-/**
- * OpenRouter exposes provider-neutral reasoning controls through
- * reasoning: { effort: ... }, while OpenAI-compatible Chat Completions
- * commonly use the OpenAI-style reasoning_effort field. Keep one per-chat
- * UI parameter and translate only for a positively identified OpenRouter
- * connection. Unsupported models are unaffected unless the user explicitly
- * enables the override.
- */
-function llc_connection_is_openrouter(array $conn): bool {
-  $base = trim((string)($conn['base_url'] ?? ''));
-  if ($base === '') return false;
-  $host = strtolower((string)(parse_url($base, PHP_URL_HOST) ?? ''));
-  if ($host === '') return false;
-  return $host === 'openrouter.ai' || str_ends_with($host, '.openrouter.ai');
-}
 
-function llc_apply_reasoning_effort_param(array $params, array $conn): array {
-  if (!array_key_exists('reasoning_effort', $params)) return $params;
-
-  $effort = strtolower(trim((string)$params['reasoning_effort']));
-  unset($params['reasoning_effort']);
-
-  // Union of currently used OpenAI/OpenRouter effort names. Individual models
-  // may support only a subset; in that case the upstream API should report it.
-  if (!in_array($effort, ['none','minimal','low','medium','high','xhigh','max'], true)) {
-    return $params;
-  }
-
-  if (llc_connection_is_openrouter($conn)) {
-    $reasoning = is_array($params['reasoning'] ?? null) ? $params['reasoning'] : [];
-    $reasoning['effort'] = $effort;
-    $params['reasoning'] = $reasoning;
-    return $params;
-  }
-
-  $params['reasoning_effort'] = $effort;
-  return $params;
-}
 
 // ---------- SSE streaming proxy ----------
 function llc_chat_stream(): void {
@@ -15884,8 +15520,8 @@ function llc_chat_stream(): void {
   if ($model === '') $model = 'gpt-4o-mini';
   $model = llc_strip_model_prefix($model, $conn);
   $modelCapabilities = llc_model_capabilities_for_request($db, $uid, $connId, $model);
-  $modelBackendType = llc_model_backend_type_for_request($db, $uid, $connId, $model);
-  $isLlamaCpp = ($modelBackendType === 'llamacpp');
+  $modelBackendType = llc_claude_is($conn) ? '' : llc_model_backend_type_for_request($db, $uid, $connId, $model);
+  if (llc_claude_is($conn)) $modelCapabilities=['image'=>false,'input_modalities'=>['text'],'source'=>'claude_cli'];
 
   $system = (string)($j['system_prompt'] ?? '');
   $params = $j['params'] ?? [];
@@ -16294,13 +15930,9 @@ $payload = array_merge([
   $upstreamStreamRequested = (($payload['stream'] ?? true) !== false);
   if (!$upstreamStreamRequested) unset($payload['stream_options']);
 
-  // llama.cpp exposes prompt-evaluation progress only when explicitly requested.
-  // Its own WebUI enables these fields for streaming chat completions. Keep them
-  // backend-specific so other OpenAI-compatible providers never receive them.
-  if ($upstreamStreamRequested && $isLlamaCpp) {
-    $payload['return_progress'] = true;
-    $payload['sse_ping_interval'] = 1;
-  }
+  // Enable the shared native progress extension only for known engines.
+  llc_apply_prompt_progress_options($payload, $modelBackendType);
+  llc_dbg_log('prompt_progress_request', ['backend'=>$modelBackendType, 'stream'=>$payload['stream'] ?? true, 'return_progress'=>$payload['return_progress'] ?? null]);
 
   // RAG recovery can take long enough for the user to stop the request. Never
   // start llama.cpp after the downstream client has already disappeared.
@@ -16562,10 +16194,7 @@ $payload = array_merge([
       $p['stream'] = $upstreamStreamRequested;
       if ($upstreamStreamRequested) $p['stream_options'] = ['include_usage' => true];
       else unset($p['stream_options']);
-      if ($upstreamStreamRequested && $isLlamaCpp) {
-        $p['return_progress'] = true;
-        $p['sse_ping_interval'] = 1;
-      }
+      llc_apply_prompt_progress_options($p, $modelBackendType);
       $p['tools'] = $tools;
       $p['tool_choice'] = 'auto';
 
@@ -16593,7 +16222,7 @@ $payload = array_merge([
           unset($enc, $payloadBytes, $anyImg);
         }
 
-        $turn = llc_stream_tool_turn_to_sse(
+        $turn = llc_claude_is($conn) ? llc_claude_tool_turn($conn,$p,$clientVisibleContent) : (llc_cgpt_is($conn) ? llc_cgpt_tool_turn($conn, $p, $clientVisibleContent) : llc_stream_tool_turn_to_sse(
           $url,
           $hdrs,
           $p,
@@ -16601,8 +16230,9 @@ $payload = array_merge([
           $clientReasoningContent,
           'tool_agent_' . $iter . '_',
           $iterActivityId,
-          $iter
-        );
+          $iter,
+          $modelBackendType === 'strata' || ($modelBackendType === '' && ($p['return_progress'] ?? null) === true)
+        ));
         $turnVisibleContent = (string)($turn['visible_content'] ?? '');
         if ($turnVisibleContent !== '') $clientVisibleContent .= $turnVisibleContent;
         $turnReasoningContent = (string)($turn['reasoning_content'] ?? '');
@@ -16982,95 +16612,14 @@ $payload = array_merge([
     }
   }
 
-  // Normal path: stream upstream directly.
-  llc_stream_upstream_to_sse($url, $hdrs, $payload);
+  // Normal path: dispatch by connection type.
+  if (llc_claude_is($conn)) llc_claude_chat_stream($conn,$payload);
+  elseif (llc_cgpt_is($conn)) llc_cgpt_chat_stream($conn, $payload);
+  else llc_stream_upstream_to_sse($url, $hdrs, $payload, $modelBackendType === 'strata' || ($modelBackendType === '' && ($payload['return_progress'] ?? null) === true));
   exit;
 }
 
-/**
- * Merge a streamed fragment without duplicating providers that resend the full
- * accumulated value instead of only the delta.
- */
-function llc_stream_merge_fragment(string $current, string $incoming): string {
-  if ($incoming === '') return $current;
-  if ($current === '') return $incoming;
-  if ($incoming === $current || str_starts_with($current, $incoming)) return $current;
-  if (str_starts_with($incoming, $current)) return $incoming;
-  return $current . $incoming;
-}
 
-/**
- * Merge OpenAI-style streamed tool_call deltas. A number of compatible servers
- * omit indexes, repeat complete fields, or use the legacy function_call shape;
- * this normalizes those variants into one stable assistant message.
- */
-function llc_stream_merge_tool_calls(array &$calls, $incoming): void {
-  if (!is_array($incoming)) return;
-
-  // A single legacy-like call may arrive as an object rather than a list.
-  if (isset($incoming['function']) || isset($incoming['id']) || isset($incoming['index'])) {
-    $incoming = [$incoming];
-  }
-
-  foreach ($incoming as $fallbackIndex => $piece) {
-    if (!is_array($piece)) continue;
-
-    $idx = null;
-    if (isset($piece['index']) && is_numeric($piece['index'])) {
-      $idx = (int)$piece['index'];
-    } else {
-      $pieceId = trim((string)($piece['id'] ?? ''));
-      if ($pieceId !== '') {
-        foreach ($calls as $knownIndex => $knownCall) {
-          if ((string)($knownCall['id'] ?? '') === $pieceId) {
-            $idx = (int)$knownIndex;
-            break;
-          }
-        }
-      }
-      if ($idx === null) {
-        if (count($calls) === 1 && !isset($piece['id'])) {
-          $idx = (int)array_key_first($calls);
-        } elseif (is_numeric($fallbackIndex) && !isset($calls[(int)$fallbackIndex])) {
-          $idx = (int)$fallbackIndex;
-        } else {
-          $idx = empty($calls) ? 0 : (max(array_map('intval', array_keys($calls))) + 1);
-        }
-      }
-    }
-
-    if (!isset($calls[$idx]) || !is_array($calls[$idx])) {
-      $calls[$idx] = [
-        'id' => '',
-        'type' => 'function',
-        'function' => ['name'=>'', 'arguments'=>''],
-      ];
-    }
-
-    $pieceId = (string)($piece['id'] ?? '');
-    if ($pieceId !== '') $calls[$idx]['id'] = llc_stream_merge_fragment((string)($calls[$idx]['id'] ?? ''), $pieceId);
-
-    $pieceType = (string)($piece['type'] ?? '');
-    if ($pieceType !== '') $calls[$idx]['type'] = $pieceType;
-
-    $fn = $piece['function'] ?? null;
-    if (!is_array($fn)) continue;
-    if (!isset($calls[$idx]['function']) || !is_array($calls[$idx]['function'])) {
-      $calls[$idx]['function'] = ['name'=>'', 'arguments'=>''];
-    }
-    if (isset($fn['name']) && is_string($fn['name'])) {
-      $calls[$idx]['function']['name'] = llc_stream_merge_fragment((string)($calls[$idx]['function']['name'] ?? ''), $fn['name']);
-    }
-    if (array_key_exists('arguments', $fn)) {
-      $argsPart = is_string($fn['arguments'])
-        ? $fn['arguments']
-        : json_encode($fn['arguments'], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE);
-      if (is_string($argsPart)) {
-        $calls[$idx]['function']['arguments'] = llc_stream_merge_fragment((string)($calls[$idx]['function']['arguments'] ?? ''), $argsPart);
-      }
-    }
-  }
-}
 
 /**
  * Describe tool arguments whose value is useful to preview while the model is
@@ -17463,682 +17012,6 @@ function llc_tool_turn_paragraph_separator(string $previous, string $incoming): 
   return str_repeat("\n", $missing);
 }
 
-/**
- * Normalize llama.cpp's streamed prompt_progress object before exposing it to
- * the browser. Only the documented numeric fields are forwarded.
- */
-function llc_prompt_progress_sse_payload(array $j): ?array {
-  $p = $j['prompt_progress'] ?? null;
-  if (!is_array($p)) return null;
-  if (!is_numeric($p['total'] ?? null) || !is_numeric($p['cache'] ?? null) || !is_numeric($p['processed'] ?? null)) {
-    return null;
-  }
-
-  $total = max(0, (int)$p['total']);
-  $cache = max(0, min($total, (int)$p['cache']));
-  $processed = max(0, min($total, (int)$p['processed']));
-  $timeMs = is_numeric($p['time_ms'] ?? null) ? max(0.0, (float)$p['time_ms']) : null;
-
-  $out = [
-    'type'=>'prompt_progress',
-    'total'=>$total,
-    'cache'=>$cache,
-    'processed'=>$processed,
-  ];
-  if ($timeMs !== null) $out['time_ms'] = $timeMs;
-  return $out;
-}
-
-/**
- * Prompt processing is over as soon as the model starts emitting any kind of
- * generation output. Tool calls count too: an agentic turn may generate no
- * visible text before invoking a tool.
- */
-function llc_chat_chunk_started_generation(array $j): bool {
-  $choice0 = $j['choices'][0] ?? null;
-  if (!is_array($choice0)) return false;
-
-  if (array_key_exists('finish_reason', $choice0) && $choice0['finish_reason'] !== null) return true;
-
-  foreach (['delta','message'] as $containerKey) {
-    $part = $choice0[$containerKey] ?? null;
-    if (!is_array($part)) continue;
-
-    foreach (['content','reasoning','reasoning_content'] as $key) {
-      if (isset($part[$key]) && is_string($part[$key]) && $part[$key] !== '') return true;
-    }
-    if (!empty($part['tool_calls']) || !empty($part['function_call'])) return true;
-  }
-  return false;
-}
-
-/**
- * Stream one tool-capable model turn to the browser while simultaneously
- * rebuilding the structured assistant message needed for the next tool-loop
- * iteration. A normal answer therefore streams exactly like the non-tool path;
- * only an actual tool_call changes control flow.
- *
- * Returns: ['message'=>array, 'finish_reason'=>string, 'stats'=>?array,
- *           'visible_content'=>string, 'reasoning_content'=>string]
- */
-function llc_stream_tool_turn_to_sse(
-  string $url,
-  array $hdrs,
-  array $payload,
-  string $previousVisibleContent = '',
-  string $previousReasoningContent = '',
-  string $toolActivityPrefix = '',
-  string $iterationActivityId = '',
-  int $iteration = 0
-): array {
-  $inThink = false;
-  $thinkCarry = '';
-  $content = '';
-  $visibleContent = '';
-  $paragraphBoundaryPending = trim($previousVisibleContent) !== '';
-  $reasoningContent = '';
-  $reasoningBoundaryPending = trim($previousReasoningContent) !== '';
-  $reasoningFields = ['reasoning'=>'', 'reasoning_content'=>''];
-  $role = 'assistant';
-  $toolCalls = [];
-  $legacyFunctionCall = ['name'=>'', 'arguments'=>''];
-  $toolPreviewStates = [];
-  $toolPreviewCommentaryEmitted = false;
-  if ($toolActivityPrefix === '') $toolActivityPrefix = 'tool_stream_';
-  $finishReason = '';
-  $stats = null;
-  $sawJsonEvent = false;
-  $sawDoneMarker = false;
-  $lastPingAt = microtime(true);
-  $rawBody = '';
-  $buf = '';
-  $promptProgressActive = false;
-  $lastLiveUsageTokens = 0;
-  $lastLiveUsageAt = 0.0;
-
-  $emitVisibleContent = function(string $chunk) use (
-    &$visibleContent, &$paragraphBoundaryPending, $previousVisibleContent
-  ): void {
-    if ($chunk === '') return;
-    $out = $chunk;
-    if ($paragraphBoundaryPending) {
-      $out = llc_tool_turn_paragraph_separator($previousVisibleContent, $chunk) . $chunk;
-      $paragraphBoundaryPending = false;
-    }
-    $visibleContent .= $out;
-    llc_sse_send(['type'=>'content','delta'=>$out]);
-  };
-
-  $emitReasoning = function(string $chunk) use (
-    &$reasoningContent, &$reasoningBoundaryPending, $previousReasoningContent
-  ): void {
-    if ($chunk === '') return;
-    $out = $chunk;
-    if ($reasoningBoundaryPending) {
-      $out = llc_tool_turn_paragraph_separator($previousReasoningContent, $chunk) . $chunk;
-      $reasoningBoundaryPending = false;
-    }
-    $reasoningContent .= $out;
-    llc_sse_send(['type'=>'reasoning','delta'=>$out]);
-  };
-
-  $emitContent = function(string $chunk) use (&$inThink, &$thinkCarry, $emitVisibleContent, $emitReasoning): void {
-    if ($chunk === '') return;
-    $parts = llc_split_think_stream($chunk, $inThink, $thinkCarry);
-    if (!empty($parts['reasoning'])) $emitReasoning($parts['reasoning']);
-    if (!empty($parts['content'])) $emitVisibleContent($parts['content']);
-  };
-
-  $updateToolPreviews = function(array &$calls, bool $force = false) use (&$toolPreviewStates, &$toolPreviewCommentaryEmitted, $toolActivityPrefix, $iterationActivityId): void {
-    foreach ($calls as $idx => $call) {
-      if (!is_array($call)) continue;
-      $fn = is_array($call['function'] ?? null) ? $call['function'] : [];
-      $name = trim((string)($fn['name'] ?? ''));
-      if ($name === '') continue;
-      $spec = llc_stream_tool_preview_spec($name);
-      if (!is_array($spec)) continue;
-      $key = (string)$idx;
-      if (!isset($toolPreviewStates[$key]) || !is_array($toolPreviewStates[$key])) {
-        $safeIndex = preg_replace('/[^A-Za-z0-9_.:-]+/', '_', $key) ?? $key;
-        $toolPreviewStates[$key] = llc_stream_tool_preview_state($spec, $toolActivityPrefix . $safeIndex);
-      }
-      $toolPreviewStates[$key]['tool_name'] = $name;
-      $argsRaw = $fn['arguments'] ?? '';
-      if (!is_string($argsRaw)) {
-        $argsRaw = json_encode($argsRaw, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE);
-      }
-      if (is_string($argsRaw)) llc_stream_tool_preview_feed($toolPreviewStates[$key], $argsRaw);
-    }
-    if (!$toolPreviewCommentaryEmitted && $iterationActivityId !== '' && !empty($toolPreviewStates)) {
-      llc_sse_send([
-        'type'=>'activity',
-        'event'=>[
-          'id'=>$iterationActivityId,
-          'kind'=>'commentary',
-          'status'=>'running',
-          'title'=>'Preparing tool action…',
-          'ts'=>(int)round(microtime(true) * 1000),
-        ],
-      ]);
-      $toolPreviewCommentaryEmitted = true;
-    }
-    llc_stream_tool_preview_emit_states($toolPreviewStates, $force);
-  };
-
-  $consumeJson = function(array $j) use (
-    &$sawJsonEvent, &$stats, &$finishReason, &$role, &$content, &$promptProgressActive,
-    &$reasoningFields, &$toolCalls, &$legacyFunctionCall, &$lastLiveUsageTokens, &$lastLiveUsageAt,
-    $iteration, $emitContent, $emitReasoning, $updateToolPreviews
-  ): void {
-    $sawJsonEvent = true;
-
-    $promptProgress = llc_prompt_progress_sse_payload($j);
-    if (is_array($promptProgress)) {
-      $promptProgressActive = true;
-      llc_sse_send($promptProgress);
-    }
-    if ($promptProgressActive && llc_chat_chunk_started_generation($j)) {
-      $promptProgressActive = false;
-      llc_sse_send(['type'=>'prompt_progress_done']);
-    }
-
-    $maybeStats = llc_extract_upstream_speed_stats($j);
-    if (is_array($maybeStats)) $stats = $maybeStats;
-
-    $choice0 = $j['choices'][0] ?? null;
-    $delta = is_array($choice0) && is_array($choice0['delta'] ?? null) ? $choice0['delta'] : null;
-    $msg = is_array($choice0) && is_array($choice0['message'] ?? null) ? $choice0['message'] : null;
-    if (!is_array($msg) && is_array($j['message'] ?? null)) $msg = $j['message'];
-
-    if (is_array($choice0) && array_key_exists('finish_reason', $choice0) && $choice0['finish_reason'] !== null) {
-      $finishReason = (string)$choice0['finish_reason'];
-    }
-
-    if (is_array($delta) && isset($delta['role']) && is_string($delta['role']) && $delta['role'] !== '') $role = $delta['role'];
-    if (is_array($msg) && isset($msg['role']) && is_string($msg['role']) && $msg['role'] !== '') $role = $msg['role'];
-
-    // Provider-native reasoning fields are streamed to the existing collapsible
-    // reasoning UI and retained in the assistant message for compatible models.
-    if (is_array($delta)) {
-      foreach (['reasoning','reasoning_content'] as $rk) {
-        if (isset($delta[$rk]) && is_string($delta[$rk]) && $delta[$rk] !== '') {
-          $reasoningFields[$rk] .= $delta[$rk];
-          $emitReasoning($delta[$rk]);
-        }
-      }
-    }
-    if (is_array($msg)) {
-      foreach (['reasoning','reasoning_content'] as $rk) {
-        if (!isset($msg[$rk]) || !is_string($msg[$rk]) || $msg[$rk] === '') continue;
-        $before = $reasoningFields[$rk];
-        $after = llc_stream_merge_fragment($before, $msg[$rk]);
-        $suffix = (str_starts_with($after, $before)) ? substr($after, strlen($before)) : $msg[$rk];
-        $reasoningFields[$rk] = $after;
-        if ($suffix !== '') $emitReasoning($suffix);
-      }
-    }
-
-    if (is_array($delta) && isset($delta['content']) && is_string($delta['content']) && $delta['content'] !== '') {
-      $content .= $delta['content'];
-      $emitContent($delta['content']);
-    } elseif (is_array($msg) && array_key_exists('content', $msg)) {
-      $incomingText = llc_msg_content_to_text($msg['content']);
-      if ($incomingText !== '') {
-        $before = $content;
-        $after = llc_stream_merge_fragment($before, $incomingText);
-        $suffix = (str_starts_with($after, $before)) ? substr($after, strlen($before)) : $incomingText;
-        $content = $after;
-        if ($suffix !== '') $emitContent($suffix);
-      }
-    }
-
-    if (is_array($delta) && isset($delta['tool_calls'])) llc_stream_merge_tool_calls($toolCalls, $delta['tool_calls']);
-    if (is_array($msg) && isset($msg['tool_calls'])) llc_stream_merge_tool_calls($toolCalls, $msg['tool_calls']);
-    if (!empty($toolCalls)) $updateToolPreviews($toolCalls);
-
-    foreach ([$delta, $msg] as $source) {
-      if (!is_array($source) || !is_array($source['function_call'] ?? null)) continue;
-      $fc = $source['function_call'];
-      if (isset($fc['name']) && is_string($fc['name'])) {
-        $legacyFunctionCall['name'] = llc_stream_merge_fragment($legacyFunctionCall['name'], $fc['name']);
-      }
-      if (array_key_exists('arguments', $fc)) {
-        $argPart = is_string($fc['arguments'])
-          ? $fc['arguments']
-          : json_encode($fc['arguments'], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE);
-        if (is_string($argPart)) $legacyFunctionCall['arguments'] = llc_stream_merge_fragment($legacyFunctionCall['arguments'], $argPart);
-      }
-    }
-    if (empty($toolCalls) && $legacyFunctionCall['name'] !== '') {
-      $legacyPreview = [0=>['function'=>$legacyFunctionCall]];
-      $updateToolPreviews($legacyPreview);
-    }
-
-    // Tool-call arguments are model output too, but unlike ordinary assistant text
-    // they are not forwarded as content/reasoning deltas. Give the browser a
-    // lightweight live estimate so its completion-token counter does not freeze
-    // for the entire duration of an agent/tool-call turn. Exact upstream usage,
-    // when available, still replaces this estimate at the end of the turn.
-    $usageText = $content;
-    foreach ($reasoningFields as $__rv) if (is_string($__rv) && $__rv !== '') $usageText .= "\n" . $__rv;
-    if (!empty($toolCalls)) {
-      $__tc = json_encode($toolCalls, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE);
-      if (is_string($__tc)) $usageText .= "\n" . $__tc;
-    } elseif ($legacyFunctionCall['name'] !== '' || $legacyFunctionCall['arguments'] !== '') {
-      $__fc = json_encode($legacyFunctionCall, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE);
-      if (is_string($__fc)) $usageText .= "\n" . $__fc;
-    }
-    $liveTokens = llc_estimate_text_tokens($usageText);
-    $liveNow = microtime(true);
-    if ($liveTokens > 0 && (
-      $liveTokens >= ($lastLiveUsageTokens + 8) ||
-      ($liveNow - $lastLiveUsageAt) >= 0.20
-    )) {
-      $lastLiveUsageTokens = $liveTokens;
-      $lastLiveUsageAt = $liveNow;
-      llc_sse_send([
-        'type'=>'agent_turn_progress',
-        'turn'=>$iteration,
-        'completion_tokens_estimate'=>$liveTokens,
-      ]);
-    }
-  };
-
-  $ch = curl_init($url);
-  curl_setopt_array($ch, [
-    CURLOPT_POST => true,
-    CURLOPT_HTTPHEADER => $hdrs,
-    CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES),
-    CURLOPT_RETURNTRANSFER => false,
-    CURLOPT_HEADER => false,
-    CURLOPT_TIMEOUT => 0,
-    CURLOPT_CONNECTTIMEOUT => 20,
-  ]);
-
-  curl_setopt($ch, CURLOPT_WRITEFUNCTION, function($ch, $data) use (&$buf, &$rawBody, &$sawDoneMarker, $consumeJson) {
-    if (connection_aborted()) return 0;
-    if (strlen($rawBody) < 1048576) $rawBody .= substr($data, 0, 1048576 - strlen($rawBody));
-    $buf .= $data;
-
-    while (true) {
-      $pos = strpos($buf, "\n");
-      if ($pos === false) break;
-      $line = trim(substr($buf, 0, $pos));
-      $buf = substr($buf, $pos + 1);
-      if ($line === '' || !str_starts_with($line, 'data:')) continue;
-
-      $eventData = trim(substr($line, 5));
-      if ($eventData === '[DONE]') {
-        $sawDoneMarker = true;
-        continue;
-      }
-      $decoded = json_decode($eventData, true);
-      if (is_array($decoded)) $consumeJson($decoded);
-    }
-
-    @ob_flush(); @flush();
-    return strlen($data);
-  });
-
-  $mh = curl_multi_init();
-  curl_multi_add_handle($mh, $ch);
-  $active = null;
-  $mrc = CURLM_OK;
-
-  do {
-    do {
-      $mrc = curl_multi_exec($mh, $active);
-    } while ($mrc === CURLM_CALL_MULTI_PERFORM);
-
-    $now = microtime(true);
-    if (($now - $lastPingAt) >= 15.0) {
-      llc_sse_send(['type'=>'ping']);
-      $lastPingAt = $now;
-    }
-
-    if (connection_aborted()) break;
-    if ($active) {
-      $selected = curl_multi_select($mh, 1.0);
-      if ($selected === -1) usleep(10000);
-    }
-  } while ($active && $mrc === CURLM_OK);
-
-  $curlErr = curl_error($ch);
-  $curlErrNo = curl_errno($ch);
-  $httpCode = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-
-  curl_multi_remove_handle($mh, $ch);
-  curl_multi_close($mh);
-  curl_close($ch);
-
-  if (connection_aborted()) exit;
-  if ($curlErrNo !== 0) {
-    $error = 'Upstream error: ' . ($curlErr ?: ('cURL errno ' . $curlErrNo));
-    llc_stream_tool_preview_fail_states($toolPreviewStates, $error);
-    throw new RuntimeException($error);
-  }
-  if ($httpCode !== 0 && ($httpCode < 200 || $httpCode >= 300)) {
-    $error = 'Upstream HTTP ' . $httpCode . ': ' . llc_status_clip(trim($rawBody), 600);
-    llc_stream_tool_preview_fail_states($toolPreviewStates, $error);
-    throw new RuntimeException($error);
-  }
-
-  // Compatibility fallback for servers that ignore stream=true and return one
-  // ordinary JSON response.
-  if (!$sawJsonEvent) {
-    $decoded = json_decode(trim($rawBody), true);
-    if (is_array($decoded)) $consumeJson($decoded);
-  }
-
-  if ($thinkCarry !== '') {
-    if ($inThink) $emitReasoning($thinkCarry);
-    else $emitVisibleContent($thinkCarry);
-    $thinkCarry = '';
-  }
-
-  if (!$sawJsonEvent) throw new RuntimeException('Upstream returned no parseable streaming response');
-
-  if ($promptProgressActive) {
-    $promptProgressActive = false;
-    llc_sse_send(['type'=>'prompt_progress_done']);
-  }
-
-  if (!empty($toolCalls)) {
-    $updateToolPreviews($toolCalls, true);
-  } elseif ($legacyFunctionCall['name'] !== '') {
-    $legacyPreview = [0=>['function'=>$legacyFunctionCall]];
-    $updateToolPreviews($legacyPreview, true);
-  }
-
-  if (empty($toolCalls) && $legacyFunctionCall['name'] !== '') {
-    $toolCalls[] = [
-      'id' => 'legacy_function_call_' . bin2hex(random_bytes(5)),
-      'type' => 'function',
-      'function' => $legacyFunctionCall,
-    ];
-  }
-
-  if (($finishReason === 'tool_calls' || $finishReason === 'function_call') && empty($toolCalls)) {
-    throw new RuntimeException('Upstream announced a tool call but returned no parseable tool data');
-  }
-
-  $toolActivityIds = [];
-  if (!empty($toolCalls)) {
-    ksort($toolCalls, SORT_NUMERIC);
-    $normalized = [];
-    foreach ($toolCalls as $idx => $tc) {
-      if (!is_array($tc)) continue;
-      if (trim((string)($tc['id'] ?? '')) === '') $tc['id'] = 'call_stream_' . $idx . '_' . bin2hex(random_bytes(4));
-      if (trim((string)($tc['type'] ?? '')) === '') $tc['type'] = 'function';
-      if (!is_array($tc['function'] ?? null)) $tc['function'] = ['name'=>'', 'arguments'=>''];
-      if (!isset($tc['function']['arguments']) || !is_string($tc['function']['arguments'])) {
-        $tc['function']['arguments'] = json_encode($tc['function']['arguments'] ?? new stdClass(), JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE);
-      }
-      $normalized[] = $tc;
-      $previewKey = (string)$idx;
-      $toolActivityIds[] = isset($toolPreviewStates[$previewKey]['activity_id'])
-        ? (string)$toolPreviewStates[$previewKey]['activity_id']
-        : '';
-    }
-    $toolCalls = $normalized;
-  }
-
-  $message = [
-    'role' => $role !== '' ? $role : 'assistant',
-    'content' => $content !== '' ? $content : null,
-  ];
-  foreach ($reasoningFields as $rk => $rv) if ($rv !== '') $message[$rk] = $rv;
-  if (!empty($toolCalls)) $message['tool_calls'] = $toolCalls;
-
-  return [
-    'message' => $message,
-    'finish_reason' => $finishReason,
-    'stats' => $stats,
-    'done_marker' => $sawDoneMarker,
-    'visible_content' => $visibleContent,
-    'reasoning_content' => $reasoningContent,
-    'tool_activity_ids' => $toolActivityIds,
-    'completion_tokens_estimate' => $lastLiveUsageTokens,
-  ];
-}
-
-/**
- * Stream an OpenAI-compatible upstream SSE response and forward it to our client SSE format.
- * Also keeps the client connection alive with pings.
- */
-function llc_stream_upstream_to_sse(string $url, array $hdrs, array $payload): void {
-  // Split inline <think>...</think> blocks out of normal content during streaming.
-  $inThink = false;
-  $thinkCarry = '';
-
-  // Track whether we already emitted a terminal 'done' event.
-  $ended = false;
-  $lastPingAt = microtime(true);
-  $lastUpstreamAt = microtime(true);
-
-  // We emit these once per assistant message (typically from the final upstream chunk).
-  $statsSent = false;
-  $promptProgressActive = false;
-
-  $ch = curl_init($url);
-  curl_setopt_array($ch, [
-    CURLOPT_POST => true,
-    CURLOPT_HTTPHEADER => $hdrs,
-    CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES),
-    CURLOPT_RETURNTRANSFER => false,
-    CURLOPT_HEADER => false,
-    CURLOPT_TIMEOUT => 0,
-    CURLOPT_CONNECTTIMEOUT => 20,
-  ]);
-
-  $buf = '';
-  // Until an SSE data frame is actually observed, retain the upstream bytes as
-  // a possible ordinary JSON completion. This is intentionally dormant for
-  // normal streaming: as soon as the first data: frame arrives the fallback
-  // buffer is discarded and the existing incremental path continues unchanged.
-  $fallbackBody = '';
-  $sawSseFrame = false;
-
-  curl_setopt($ch, CURLOPT_WRITEFUNCTION, function($ch, $data) use (&$buf, &$fallbackBody, &$sawSseFrame, &$inThink, &$thinkCarry, &$ended, &$lastUpstreamAt, &$statsSent, &$promptProgressActive) {
-    if (connection_aborted()) return 0;
-    $lastUpstreamAt = microtime(true);
-    if (!$sawSseFrame) $fallbackBody .= $data;
-    $buf .= $data;
-
-    while (true) {
-      $pos = strpos($buf, "\n");
-      if ($pos === false) break;
-      $line = trim(substr($buf, 0, $pos));
-      $buf = substr($buf, $pos + 1);
-
-      if ($line === '' || !str_starts_with($line, 'data:')) continue;
-      if (!$sawSseFrame) {
-        $sawSseFrame = true;
-        $fallbackBody = '';
-      }
-      $payload = trim(substr($line, 5));
-      if ($payload === '[DONE]') {
-        if ($promptProgressActive) {
-          $promptProgressActive = false;
-          llc_sse_send(['type'=>'prompt_progress_done']);
-        }
-        if ($thinkCarry !== '') {
-          llc_sse_send(['type'=>($inThink?'reasoning':'content'),'delta'=>$thinkCarry]);
-          $thinkCarry = '';
-        }
-        if (!$ended) {
-          $ended = true;
-          llc_sse_send(['type'=>'done']);
-        }
-        continue;
-      }
-
-      $j = json_decode($payload, true);
-      if (!is_array($j)) continue;
-
-      $promptProgress = llc_prompt_progress_sse_payload($j);
-      if (is_array($promptProgress)) {
-        $promptProgressActive = true;
-        llc_sse_send($promptProgress);
-      }
-      if ($promptProgressActive && llc_chat_chunk_started_generation($j)) {
-        $promptProgressActive = false;
-        llc_sse_send(['type'=>'prompt_progress_done']);
-      }
-
-      // Forward upstream usage/timings (llama.cpp etc.) once we see them.
-      // Many backends only provide these in the *final* chunk.
-      if (!$statsSent) {
-        $stats = llc_extract_upstream_speed_stats($j);
-        if (is_array($stats)) {
-          $statsSent = true;
-          llc_sse_send($stats);
-        }
-      }
-
-      $choice0 = $j['choices'][0] ?? null;
-      $delta = (is_array($choice0) ? ($choice0['delta'] ?? null) : null);
-      $msg = (is_array($choice0) ? ($choice0['message'] ?? null) : null);
-      if (!is_array($msg)) $msg = ($j['message'] ?? null);
-
-      if (is_array($delta)) {
-        foreach (['reasoning','reasoning_content'] as $rk) {
-          if (isset($delta[$rk]) && is_string($delta[$rk]) && $delta[$rk] !== '') {
-            llc_sse_send(['type'=>'reasoning','delta'=>$delta[$rk]]);
-          }
-        }
-      }
-      if (is_array($msg)) {
-        foreach (['reasoning','reasoning_content'] as $rk) {
-          if (isset($msg[$rk]) && is_string($msg[$rk]) && $msg[$rk] !== '') {
-            llc_sse_send(['type'=>'reasoning','delta'=>$msg[$rk]]);
-          }
-        }
-      }
-
-      $contentChunk = null;
-      if (is_array($delta) && isset($delta['content']) && is_string($delta['content']) && $delta['content'] !== '') {
-        $contentChunk = $delta['content'];
-      } elseif (is_array($msg) && isset($msg['content']) && is_string($msg['content']) && $msg['content'] !== '') {
-        $contentChunk = $msg['content'];
-      }
-
-      if (is_string($contentChunk) && $contentChunk !== '') {
-        $parts = llc_split_think_stream($contentChunk, $inThink, $thinkCarry);
-        if (!empty($parts['reasoning'])) llc_sse_send(['type'=>'reasoning','delta'=>$parts['reasoning']]);
-        if (!empty($parts['content'])) llc_sse_send(['type'=>'content','delta'=>$parts['content']]);
-      }
-    }
-
-    @ob_flush(); @flush();
-    return strlen($data);
-  });
-
-  $mh = curl_multi_init();
-  curl_multi_add_handle($mh, $ch);
-  $active = null;
-
-  do {
-    do {
-      $mrc = curl_multi_exec($mh, $active);
-    } while ($mrc === CURLM_CALL_MULTI_PERFORM);
-
-    $now = microtime(true);
-    if (($now - $lastPingAt) >= 15.0) {
-      llc_sse_send(['type'=>'ping']);
-      $lastPingAt = $now;
-    }
-
-    if (connection_aborted()) {
-      break;
-    }
-
-    if ($active) curl_multi_select($mh, 1.0);
-  } while ($active && $mrc === CURLM_OK);
-
-  $curlErr = curl_error($ch);
-  $curlErrNo = curl_errno($ch);
-  $httpCode = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-
-  curl_multi_remove_handle($mh, $ch);
-  curl_multi_close($mh);
-  curl_close($ch);
-
-  if (connection_aborted()) exit;
-
-  if ($curlErrNo !== 0) llc_sse_error('Upstream error: ' . ($curlErr ?: ('cURL errno ' . $curlErrNo)));
-  if ($httpCode !== 0 && ($httpCode < 200 || $httpCode >= 300)) llc_sse_error('Upstream HTTP ' . $httpCode);
-
-  // Compatibility path for stream=false (or a compatible server that ignores
-  // stream=true and returns one normal chat-completions JSON object). The client
-  // still receives the same content/reasoning/stats/done SSE events, just all at
-  // once after the upstream request finishes.
-  if (!$sawSseFrame && trim($fallbackBody) !== '') {
-    $j = json_decode(trim($fallbackBody), true);
-    if (!is_array($j)) llc_sse_error('Upstream returned invalid JSON response');
-    llc_emit_nonstream_chat_completion_to_sse($j, $inThink, $thinkCarry, $statsSent);
-  }
-
-  if ($promptProgressActive) {
-    $promptProgressActive = false;
-    llc_sse_send(['type'=>'prompt_progress_done']);
-  }
-
-  if ($thinkCarry !== '') {
-    llc_sse_send(['type'=>($inThink?'reasoning':'content'),'delta'=>$thinkCarry]);
-    $thinkCarry = '';
-  }
-  if (!$ended) llc_sse_send(['type'=>'done']);
-}
-
-/**
- * Convert one ordinary OpenAI-compatible chat completion JSON response into
- * the same SSE event types the browser already consumes for streamed replies.
- */
-function llc_emit_nonstream_chat_completion_to_sse(array $j, bool &$inThink, string &$thinkCarry, bool &$statsSent): void {
-  if (isset($j['error'])) {
-    $encodedError = is_array($j['error'])
-      ? json_encode($j['error'], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE)
-      : '';
-    $upstreamError = is_array($j['error'])
-      ? (string)($j['error']['message'] ?? ($encodedError !== false ? $encodedError : ''))
-      : (string)$j['error'];
-    llc_sse_error('Upstream error: ' . ($upstreamError !== '' ? $upstreamError : 'unknown error'));
-  }
-
-  if (!$statsSent) {
-    $stats = llc_extract_upstream_speed_stats($j);
-    if (is_array($stats)) {
-      $statsSent = true;
-      llc_sse_send($stats);
-    }
-  }
-
-  $choice0 = $j['choices'][0] ?? null;
-  $msg = (is_array($choice0) ? ($choice0['message'] ?? null) : null);
-  if (!is_array($msg)) $msg = ($j['message'] ?? null);
-
-  if (is_array($msg)) {
-    foreach (['reasoning','reasoning_content'] as $rk) {
-      if (isset($msg[$rk]) && is_string($msg[$rk]) && $msg[$rk] !== '') {
-        llc_sse_send(['type'=>'reasoning','delta'=>$msg[$rk]]);
-      }
-    }
-  }
-
-  $content = is_array($msg) ? llc_msg_content_to_text($msg['content'] ?? '') : '';
-  // A few older OpenAI-compatible servers use choices[0].text even on their
-  // chat endpoint. Accept it only as a non-stream fallback.
-  if ($content === '' && is_array($choice0) && isset($choice0['text']) && is_string($choice0['text'])) {
-    $content = $choice0['text'];
-  }
-
-  if ($content !== '') {
-    $parts = llc_split_think_stream($content, $inThink, $thinkCarry);
-    if (!empty($parts['reasoning'])) llc_sse_send(['type'=>'reasoning','delta'=>$parts['reasoning']]);
-    if (!empty($parts['content'])) llc_sse_send(['type'=>'content','delta'=>$parts['content']]);
-  }
-}
 
 function llc_sse_send(array $obj): void {
   $payload = json_encode($obj, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE);
@@ -18160,158 +17033,6 @@ function llc_sse_send(array $obj): void {
 }
 
 
-
-/**
- * Extract prompt/generation speed stats from various OpenAI-compatible backends.
- * - llama.cpp typically returns {timings:{prompt_per_second,predicted_per_second,prompt_n,prompt_ms,predicted_n,predicted_ms}}
- * - Some servers only return token counts (usage / completion_token, etc.)
- *
- * Returns an SSE payload: {type:"stats", prompt_tps?, gen_tps?, prompt_tokens?, completion_tokens?, total_tokens?}
- */
-function llc_extract_upstream_speed_stats(array $j): ?array {
-  $tim = (isset($j['timings']) && is_array($j['timings'])) ? $j['timings'] : null;
-
-  // llama.cpp sometimes exposes the same fields top-level (not nested under "timings").
-  // Example keys: prompt_n, prompt_ms, prompt_per_second, predicted_n, predicted_ms, predicted_per_second.
-  if ($tim === null) {
-    $maybe = [];
-    foreach (['prompt_n','prompt_ms','prompt_per_second','predicted_n','predicted_ms','predicted_per_second'] as $k) {
-      if (array_key_exists($k, $j)) $maybe[$k] = $j[$k];
-    }
-    if (!empty($maybe)) $tim = $maybe;
-  }
-
-  $usage = null;
-  if (isset($j['usage']) && is_array($j['usage'])) $usage = $j['usage'];
-
-  // Normalize token counts
-  $pt = null; $ct = null; $tt = null;
-
-  $pickInt = function($arr, array $keys) {
-    foreach ($keys as $k) {
-      if (is_array($arr) && isset($arr[$k]) && is_numeric($arr[$k])) return (int)$arr[$k];
-    }
-    return null;
-  };
-
-  if (is_array($usage)) {
-    $pt = $pickInt($usage, ['prompt_tokens','prompt_token','input_tokens','input_token']);
-    $ct = $pickInt($usage, ['completion_tokens','completion_token','output_tokens','output_token','completion_token_count','output_token_count']);
-    $tt = $pickInt($usage, ['total_tokens','total_token']);
-    if ($tt === null && $pt !== null && $ct !== null) $tt = $pt + $ct;
-  } else {
-    $pt = $pickInt($j, ['prompt_tokens','prompt_token','input_tokens','input_token']);
-    $ct = $pickInt($j, ['completion_tokens','completion_token','output_tokens','output_token','completion_token_count','output_token_count']);
-    $tt = $pickInt($j, ['total_tokens','total_token']);
-    if ($tt === null && $pt !== null && $ct !== null) $tt = $pt + $ct;
-  }
-
-  // If usage is missing, llama.cpp may expose counts top-level too.
-  if ($pt === null && isset($j['prompt_n']) && is_numeric($j['prompt_n'])) $pt = (int)$j['prompt_n'];
-  if ($ct === null && isset($j['predicted_n']) && is_numeric($j['predicted_n'])) $ct = (int)$j['predicted_n'];
-  if ($tt === null && $pt !== null && $ct !== null) $tt = $pt + $ct;
-
-  // Normalize timings into tok/s
-  $promptTps = null; $genTps = null;
-  if (is_array($tim)) {
-    if (isset($tim['prompt_per_second']) && is_numeric($tim['prompt_per_second'])) {
-      $promptTps = (float)$tim['prompt_per_second'];
-    } elseif (isset($tim['prompt_n'], $tim['prompt_ms']) && is_numeric($tim['prompt_n']) && is_numeric($tim['prompt_ms']) && (float)$tim['prompt_ms'] > 0) {
-      $promptTps = ((float)$tim['prompt_n']) / (((float)$tim['prompt_ms']) / 1000.0);
-    }
-
-    if (isset($tim['predicted_per_second']) && is_numeric($tim['predicted_per_second'])) {
-      $genTps = (float)$tim['predicted_per_second'];
-    } elseif (isset($tim['predicted_n'], $tim['predicted_ms']) && is_numeric($tim['predicted_n']) && is_numeric($tim['predicted_ms']) && (float)$tim['predicted_ms'] > 0) {
-      $genTps = ((float)$tim['predicted_n']) / (((float)$tim['predicted_ms']) / 1000.0);
-    }
-
-    // If usage didn't include counts, llama.cpp timings can.
-    if ($pt === null && isset($tim['prompt_n']) && is_numeric($tim['prompt_n'])) $pt = (int)$tim['prompt_n'];
-    if ($ct === null && isset($tim['predicted_n']) && is_numeric($tim['predicted_n'])) $ct = (int)$tim['predicted_n'];
-    if ($tt === null && $pt !== null && $ct !== null) $tt = $pt + $ct;
-  }
-
-  if ($promptTps === null && $genTps === null && $pt === null && $ct === null && $tt === null) return null;
-
-  $out = ['type' => 'stats'];
-  if ($promptTps !== null) $out['prompt_tps'] = $promptTps;
-  if ($genTps !== null) $out['gen_tps'] = $genTps;
-  if ($pt !== null) $out['prompt_tokens'] = $pt;
-  if ($ct !== null) $out['completion_tokens'] = $ct;
-  if ($tt !== null) $out['total_tokens'] = $tt;
-
-  return $out;
-}
-
-/**
- * Streaming-safe splitter for inline <think>...</think> blocks.
- * Returns ['content'=>string,'reasoning'=>string]. Keeps state across calls.
- */
-function llc_split_think_stream(string $chunk, bool &$inThink, string &$carry): array {
-  $open = '<think>';
-  $close = '</think>';
-  $s = $carry . $chunk;
-  $carry = '';
-
-  $outC = '';
-  $outR = '';
-  $i = 0;
-  $n = strlen($s);
-  $openKeep = max(0, strlen($open) - 1);
-  $closeKeep = max(0, strlen($close) - 1);
-
-  while ($i < $n) {
-    if (!$inThink) {
-      $pos = strpos($s, $open, $i);
-      if ($pos === false) {
-        $tail = substr($s, $i);
-        [$emit, $carryPart] = llc_utf8_split_keep($tail, $openKeep);
-        $outC .= $emit;
-        $carry = $carryPart;
-        break;
-      }
-      $outC .= substr($s, $i, $pos - $i);
-      $i = $pos + strlen($open);
-      $inThink = true;
-    } else {
-      $pos = strpos($s, $close, $i);
-      if ($pos === false) {
-        $tail = substr($s, $i);
-        [$emit, $carryPart] = llc_utf8_split_keep($tail, $closeKeep);
-        $outR .= $emit;
-        $carry = $carryPart;
-        break;
-      }
-      $outR .= substr($s, $i, $pos - $i);
-      $i = $pos + strlen($close);
-      $inThink = false;
-    }
-  }
-
-  return ['content'=>$outC, 'reasoning'=>$outR];
-}
-
-
-/**
- * Split a string into [emit, carry] keeping at most $keep bytes in carry,
- * but never starting carry on a UTF-8 continuation byte (prevents invalid UTF-8 chunks).
- */
-function llc_utf8_split_keep(string $s, int $keep): array {
-  if ($keep <= 0) return [$s, ''];
-  $len = strlen($s);
-  if ($len <= $keep) return ['', $s];
-  $cut = $len - $keep;
-  // Move cut backward until we land on a UTF-8 leading byte (or ASCII).
-  while ($cut > 0) {
-    $b = ord($s[$cut]);
-    if (($b & 0xC0) !== 0x80) break; // not a continuation byte
-    $cut--;
-  }
-  if ($cut <= 0) return ['', $s];
-  return [substr($s, 0, $cut), substr($s, $cut)];
-}
-
 function llc_sse_error(string $msg): void {
   llc_dbg_log('sse_error', ['error'=>$msg]);
   // chat_stream may already have committed the SSE response (intentionally, so
@@ -18323,8 +17044,8 @@ function llc_sse_error(string $msg): void {
     header('Connection: keep-alive');
     header('X-Accel-Buffering: no');
   }
-  echo "data: " . json_encode(['type'=>'error','error'=>$msg], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES) . "\n\n";
-  echo "data: " . json_encode(['type'=>'done'], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES) . "\n\n";
+  llc_sse_send(['type'=>'error','error'=>$msg]);
+  llc_sse_send(['type'=>'done']);
   @ob_flush(); @flush();
   exit;
 }

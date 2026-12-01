@@ -232,6 +232,12 @@ body{
 .chat-area:focus{outline:none;}
 .chat-messages{max-width:800px;margin:0 auto;width:100%;padding-bottom:24px;}
 .message{margin-bottom:28px;display:flex;gap:12px;}
+/* Optional user-message background. Keep the default and assistant layout unchanged. */
+.chat-messages.highlight-user-messages > .message.user{
+  background:var(--bg-tertiary);
+  border-radius:12px;
+  padding:12px;
+}
 .message-avatar{width:28px;height:28px;border-radius:50%;background:var(--bg-tertiary);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600;flex-shrink:0;margin-top:2px;}
 .message.user .message-avatar{background:var(--accent);color:var(--bg-sidebar)}
 .message-wrapper{flex:1;min-width:0}
@@ -2275,6 +2281,14 @@ body{
   font-size:13px;
   user-select:none;
 }
+/* Per-server tool permissions */
+.mcp-tool-details{border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--surface);min-width:0;}
+.mcp-tool-details > summary{cursor:pointer;color:var(--text-secondary);font-size:13px;}
+.mcp-tool-details > summary .hint{margin-left:8px;}
+.mcp-tool-controls{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:10px 0;}
+.mcp-tool-controls .btn{font-size:12px;}
+.mcp-tool-list{max-height:300px;overflow:auto;display:flex;flex-direction:column;gap:8px;margin:8px 0 10px;}
+.mcp-tool-row{padding:7px 4px;overflow-wrap:anywhere;}
 .mcp-raw-editor{ margin-top:12px; }
 .mcp-raw-actions{ display:flex; justify-content:flex-end; gap:8px; margin-top:8px; }
 
@@ -2574,3 +2588,82 @@ body{
   .settings-body .llc-switch{ margin-top:1px; }
 }
 
+
+/* ChatGPT OAuth: manual callback is shown only in a focused modal. */
+.llc-cgpt-modal { position:fixed; inset:0; z-index:2600; display:grid; place-items:center; padding:16px; }
+.llc-cgpt-modal-backdrop { position:absolute; inset:0; background:rgba(0,0,0,.67); }
+.llc-cgpt-modal-panel { position:relative; z-index:1; width:min(560px,100%); max-height:calc(100dvh - 32px); overflow-y:auto; background:var(--bg-main); border:1px solid var(--border); border-radius:12px; box-shadow:0 20px 60px rgba(0,0,0,.48); }
+.llc-cgpt-modal-header { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:15px 18px; border-bottom:1px solid var(--border); }
+.llc-cgpt-modal-header strong { font-size:15px; }
+.llc-cgpt-modal-body { padding:18px; display:grid; gap:14px; color:var(--text-secondary); font-size:13px; line-height:1.55; }
+.llc-cgpt-instructions { padding-left:22px; display:grid; gap:8px; }
+.llc-cgpt-modal .form-field { display:flex; flex-direction:column; gap:6px; }
+.llc-cgpt-modal textarea { width:100%; min-width:0; background:var(--input-bg); color:var(--text-primary); border:1px solid var(--border); border-radius:8px; padding:10px; resize:vertical; }
+
+/* Native code syntax highlighting (display only). */
+:root{
+  --hl-keyword:#c586c0; --hl-string:#ce9178; --hl-number:#b5cea8;
+  --hl-comment:#9bad92; --hl-function:#dcdcaa; --hl-tag:#80bfff;
+  --hl-attribute:#9cdcfe; --hl-type:#4ec9b0; --hl-literal:#80bfff;
+  --hl-variable:#9cdcfe; --hl-meta:#c6a9ec;
+  --hl-addition:#a6d9a0; --hl-deletion:#f2a0a0;
+}
+.codeblock-labeled{position:relative;margin:12px 0;}
+.codeblock-labeled .code-language{
+  display:block; min-height:44px; padding:13px 116px 10px 12px;
+  border:1px solid var(--border); border-bottom:0; border-radius:10px 10px 0 0;
+  background:var(--bg-tertiary); color:var(--text-secondary);
+  font-size:12px; line-height:20px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+.message-content .codeblock-labeled pre,
+.document-preview.markdown-preview .codeblock-labeled pre{margin:0;border-radius:0 0 10px 10px;}
+.document-preview.markdown-preview .codeblock-labeled .code-language{padding-right:12px;min-height:0;padding-top:6px;padding-bottom:6px;}
+.codeblock pre code .hl-keyword{color:var(--hl-keyword);}
+.codeblock pre code .hl-string{color:var(--hl-string);}
+.codeblock pre code .hl-number{color:var(--hl-number);}
+.codeblock pre code .hl-comment{color:var(--hl-comment);}
+.codeblock pre code .hl-function{color:var(--hl-function);}
+.codeblock pre code .hl-tag{color:var(--hl-tag);}
+.codeblock pre code .hl-attribute{color:var(--hl-attribute);}
+.codeblock pre code .hl-type{color:var(--hl-type);}
+.codeblock pre code .hl-literal{color:var(--hl-literal);}
+.codeblock pre code .hl-variable{color:var(--hl-variable);}
+.codeblock pre code .hl-meta{color:var(--hl-meta);}
+.codeblock pre code .hl-addition{color:var(--hl-addition);}
+.codeblock pre code .hl-deletion{color:var(--hl-deletion);}
+
+/* Text ranges: no span per token. Keep the same palette as the fallback. */
+::highlight(llc-hl-keyword){color:var(--hl-keyword);}
+::highlight(llc-hl-string){color:var(--hl-string);}
+::highlight(llc-hl-number){color:var(--hl-number);}
+::highlight(llc-hl-comment){color:var(--hl-comment);}
+::highlight(llc-hl-function){color:var(--hl-function);}
+::highlight(llc-hl-tag){color:var(--hl-tag);}
+::highlight(llc-hl-attribute){color:var(--hl-attribute);}
+::highlight(llc-hl-type){color:var(--hl-type);}
+::highlight(llc-hl-literal){color:var(--hl-literal);}
+::highlight(llc-hl-variable){color:var(--hl-variable);}
+::highlight(llc-hl-meta){color:var(--hl-meta);}
+::highlight(llc-hl-addition){color:var(--hl-addition);}
+::highlight(llc-hl-deletion){color:var(--hl-deletion);}
+
+/* Errors are separate from the model's answer and remain readable after a rerender. */
+.chat-error-notice{margin:12px 0;padding:10px 12px;border:1px solid rgba(239,68,68,.55);border-radius:8px;background:rgba(239,68,68,.07);color:var(--text-primary);font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere;}
+.chat-error-notice strong{display:block;color:#f87171;margin-bottom:4px;}
+.chat-error-notice .chat-save-retry{display:block;margin-top:8px;}
+
+/* Claude connection: compact controls, wrap on narrow screens. */
+.conn-form .claude-actions { flex-wrap:wrap; justify-content:flex-start; }
+.claude-actions .btn { flex:0 1 auto; min-width:0; width:auto; white-space:nowrap; padding:7px 12px; font-size:13px; }
+.claude-actions .btn:disabled { opacity:.4; cursor:not-allowed; }
+.claude-diagnostics { margin-top:12px; font-size:13px; }
+.claude-diagnostics summary { cursor:pointer; }
+#conn-claude-result { overflow-wrap:anywhere; }
+
+#conn-claude-login-panel{margin-top:10px;padding:10px 0;}
+#conn-claude-login-link{display:inline-flex;width:auto;min-width:0;text-decoration:none;}
+#conn-claude-login-link.hidden{display:none;}
+#conn-claude-code-panel{margin-top:10px;}
+#conn-claude-send-code{align-self:flex-start;}
+#conn-claude-code-status:empty{display:none;}
+#conn-claude-profile{overflow-wrap:anywhere;}

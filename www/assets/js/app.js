@@ -1,3 +1,5 @@
+import { highlightCode, languageInfo, clearHighlights, paintHighlights, reuseHighlightedCodes, renderHighlightedStream, forgetHighlightedStream } from './highlight.js?v=3';
+
 document.addEventListener('DOMContentLoaded', () => {
   const $  = (s, c=document) => c.querySelector(s);
   const $$ = (s, c=document) => Array.from(c.querySelectorAll(s));
@@ -799,7 +801,7 @@ Delete the local file anyway? A stale index may remain in ragd.`);
     users: [],
     user: null,
     models: [],
-    ui: { model:'', connectionId:'', systemPrompt:'', ragAvailable:false, ragAutoEnable:false, ragUrl:'', ragTopK:8, ragTimeoutSec:180, ragDefaultMode:'hybrid', webPreferAttachments:false, mediaImageInline:true, mediaAudioInline:false, uploadHardLimitMb:50, mediaImageInlineLimitMb:8, mediaAudioInlineLimitMb:15, pdfMemorySaving:false, agentActivityMode:'tail', agentActivityMaxTokens:1000, agentCompactAboveTokens:100000, agentCompactKeepToolRounds:6, agentCompactEmergencyEnabled:false, agentCompactModelKey:'__current__', agentCompactReasoningNone:true, webAutoEnable:false, webSearchAutoEnable:false, webAllowPrivate:false, webFetchMaxChars:50000, webToolMaxChars:60000, searchProvider:'serper', serperApiKey:'', braveApiKey:'', exaApiKey:'', searchCustomUrl:'', searchCustomNewsUrl:'', searchCustomAllowPrivate:false, searchCustomApiKey:'', searchNgxUrl:'', searchNgxAllowPrivate:false, searchNgxApiKey:'', searchGl:'us', searchHl:'en', searchNum:10, imageProvider:'openai', imageBaseUrl:'https://api.openai.com/v1', imageApiKey:'', imageModel:'gpt-image-2', imageOpenaiModels:[], imageOpenaiModelsBusy:false, imageOpenaiModelsError:'', imageOpenrouterBaseUrl:'https://openrouter.ai/api/v1', imageOpenrouterApiKey:'', imageOpenrouterModel:'google/gemini-3-pro-image-preview', imageOpenrouterModels:[], imageOpenrouterModelsBusy:false, imageComfyProfiles:[], imageComfyProfileId:'', imageSettingsMode:'generation', imageEditComfyProfiles:[], imageEditComfyProfileId:'', imageEditComfyUrl:'', imageEditComfyWorkflow:'', imageEditComfyBindings:'', imageEditComfySeed:-1, imageEditComfySteps:20, imageEditComfyGuidance:3.5, imageEditComfyWidth:1024, imageEditComfyHeight:1024, imageEditComfyBatch:1, imageEditComfyMegapixels:1, imageEditComfyTimeout:900, imageEditComfyApplyDefaults:false, imageAutoEnable:false, imageSize:'auto', imageQuality:'auto', imageBackground:'auto', imageOutputFormat:'png', visionAutoAttachLastImage:true, voiceApiKey:'', voiceAutoEnable:false, voiceAutoSend:true, voiceTtsProvider:'browser', voiceTtsModel:'gpt-4o-mini-tts', voiceTtsVoice:'marin', usersShowAll:false, pricing: [], customTools: [], customToolsJson: '[]', customToolsAutoEnable:false, mcpServers: [], mcpServersJson: '[]', mcpServersAutoEnable:false, mcpContextMode:'externalize', mcpExternalizeAboveTokens:6000, mcpPreviewMaxTokens:2500, mcpFullFirstPassMaxTokens:32000, modelCapabilityOverrides:{} },
+    ui: { autoScroll:true, syntaxHighlighting:true, highlightUserMessages:false, model:'', connectionId:'', systemPrompt:'', ragAvailable:false, ragAutoEnable:false, ragUrl:'', ragTopK:8, ragTimeoutSec:180, ragDefaultMode:'hybrid', webPreferAttachments:false, mediaImageInline:true, mediaAudioInline:false, uploadHardLimitMb:50, mediaImageInlineLimitMb:8, mediaAudioInlineLimitMb:15, pdfMemorySaving:false, agentActivityMode:'tail', agentActivityMaxTokens:1000, agentCompactAboveTokens:100000, agentCompactKeepToolRounds:6, agentCompactEmergencyEnabled:false, agentCompactModelKey:'__current__', agentCompactReasoningNone:true, webAutoEnable:false, webSearchAutoEnable:false, webAllowPrivate:false, webFetchMaxChars:50000, webToolMaxChars:60000, searchProvider:'serper', serperApiKey:'', braveApiKey:'', exaApiKey:'', searchCustomUrl:'', searchCustomNewsUrl:'', searchCustomAllowPrivate:false, searchCustomApiKey:'', searchNgxUrl:'', searchNgxAllowPrivate:false, searchNgxApiKey:'', searchGl:'us', searchHl:'en', searchNum:10, imageProvider:'openai', imageBaseUrl:'https://api.openai.com/v1', imageApiKey:'', imageModel:'gpt-image-2', imageOpenaiModels:[], imageOpenaiModelsBusy:false, imageOpenaiModelsError:'', imageOpenrouterBaseUrl:'https://openrouter.ai/api/v1', imageOpenrouterApiKey:'', imageOpenrouterModel:'google/gemini-3-pro-image-preview', imageOpenrouterModels:[], imageOpenrouterModelsBusy:false, imageComfyProfiles:[], imageComfyProfileId:'', imageSettingsMode:'generation', imageEditComfyProfiles:[], imageEditComfyProfileId:'', imageEditComfyUrl:'', imageEditComfyWorkflow:'', imageEditComfyBindings:'', imageEditComfySeed:-1, imageEditComfySteps:20, imageEditComfyGuidance:3.5, imageEditComfyWidth:1024, imageEditComfyHeight:1024, imageEditComfyBatch:1, imageEditComfyMegapixels:1, imageEditComfyTimeout:900, imageEditComfyApplyDefaults:false, imageAutoEnable:false, imageSize:'auto', imageQuality:'auto', imageBackground:'auto', imageOutputFormat:'png', visionAutoAttachLastImage:true, voiceApiKey:'', voiceAutoEnable:false, voiceAutoSend:true, voiceTtsProvider:'browser', voiceTtsModel:'gpt-4o-mini-tts', voiceTtsVoice:'marin', usersShowAll:false, pricing: [], customTools: [], customToolsJson: '[]', customToolsAutoEnable:false, mcpServers: [], mcpServersJson: '[]', mcpServersAutoEnable:false, mcpContextMode:'externalize', mcpExternalizeAboveTokens:6000, mcpPreviewMaxTokens:2500, mcpFullFirstPassMaxTokens:32000, modelCapabilityOverrides:{} },
     defaults: { systemPrompt:'' },
     loadingChat: false,
     attachments: [],
@@ -1011,6 +1013,9 @@ const mcpEditorCancel = $('#mcp-editor-cancel');
 const mcpEditorSave = $('#mcp-editor-save');
 const mcpEditorTest = $('#mcp-editor-test');
 const mcpEditorResult = $('#mcp-editor-result');
+const mcpEditorTools = $('#mcp-editor-tools');
+const mcpEditorToolsBody = $('#mcp-editor-tools-body');
+const mcpEditorToolsSummary = $('#mcp-editor-tools-summary');
 const mcpEditIndex = $('#mcp-edit-index');
 const mcpEditName = $('#mcp-edit-name');
 const mcpEditId = $('#mcp-edit-id');
@@ -1029,6 +1034,9 @@ const mcpEditTimeout = $('#mcp-edit-timeout');
 const mcpEditMaxResponse = $('#mcp-edit-max-response');
 const mcpEditFollowExecJobs = $('#mcp-edit-follow-exec-jobs');
 const generalSuperNote = $('#general-superadmin-note');
+const settingAutoScroll = $('#setting-auto-scroll');
+const settingSyntaxHighlighting = $('#setting-syntax-highlighting');
+const settingHighlightUserMessages = $('#setting-highlight-user-messages');
 const settingWebAutoEnable = $('#setting-web-auto-enable');
 const settingWebSearchAutoEnable = $('#setting-websearch-auto-enable');
 const settingWebAllowPrivate = $('#setting-web-allow-private');
@@ -1184,6 +1192,27 @@ const settingImageEditComfyApplyDefaults = $('#setting-image-edit-comfyui-apply-
   const connTestBtn = $('#conn-test-btn');
   const connTestResult = $('#conn-test-result');
   const connSaveBtn = $('#conn-save-btn');
+  const connType = $('#conn-type');
+  const connTypeField = $('#conn-type-field');
+  const connApiFields = $('#conn-api-fields');
+  const connChatgptFields = $('#conn-chatgpt-fields');
+  const connChatgptStart = $('#conn-chatgpt-start');
+  const connChatgptReturn = $('#conn-chatgpt-return');
+  const connChatgptCallback = $('#conn-chatgpt-callback');
+  const connChatgptFinish = $('#conn-chatgpt-finish');
+  const connChatgptOpen = $('#conn-chatgpt-open');
+  const connChatgptResult = $('#conn-chatgpt-result');
+  const connChatgptCancel = $('#conn-chatgpt-cancel');
+  const connChatgptManualTrigger = $('#conn-chatgpt-manual-trigger');
+  const connChatgptRemoteModal = $('#conn-chatgpt-remote-modal');
+  const connChatgptModalStart = $('#conn-chatgpt-modal-start');
+  const connChatgptModalActions = $('#conn-chatgpt-modal-actions');
+  const connChatgptModalIntro = $('#conn-chatgpt-remote-intro');
+  const connChatgptModalResult = $('#conn-chatgpt-modal-result');
+  const connChatgptLocalHint = $('#conn-chatgpt-local-hint');
+  // Keep the dialog outside the transformed, scroll-clipped Settings panel.
+  if (connChatgptRemoteModal) document.body.appendChild(connChatgptRemoteModal);
+
 
   // Pricing (Settings → Pricing)
   const pricingListEl = $('#pricing-list');
@@ -2281,7 +2310,7 @@ ${h}
   }
 
   async function ensureModelContext(model=currentModelEntry()){
-    if (!model || String(model?.backend?.type || '') !== 'llamacpp') return;
+    if (!model || !['llamacpp', 'strata', 'gufo'].includes(String(model?.backend?.type || ''))) return;
     const existing = Number(model.context_window);
     if (Number.isFinite(existing) && existing > 0) return;
     if (model._context_window_checked) return;
@@ -2389,6 +2418,7 @@ ${h}
   }
 
   function normalizePromptProgress(obj){
+    if (obj?.pending === true) return {pending:true};
     const totalRaw = Number(obj?.total);
     const cacheRaw = Number(obj?.cache);
     const processedRaw = Number(obj?.processed);
@@ -2532,6 +2562,19 @@ ${h}
 
     const pp = streamRec?.promptProgress;
     if (!requestDismissed && pp) {
+      if (pp.pending === true) {
+        if (runtimeActivityTitle) runtimeActivityTitle.textContent = 'Waiting for first token';
+        if (runtimeActivityDetail) {
+          runtimeActivityDetail.textContent = 'Waiting for prompt progress or model output';
+          runtimeActivityDetail.title = runtimeActivityDetail.textContent;
+        }
+        if (runtimeActivityProgress && runtimeActivityProgressFill) {
+          runtimeActivityProgress.classList.add('indeterminate');
+          runtimeActivityProgressFill.style.width = '';
+        }
+        runtimeActivity.classList.remove('hidden');
+        return;
+      }
       const total = Math.max(0, Number(pp.total) || 0);
       const cache = Math.max(0, Math.min(total, Number(pp.cache) || 0));
       const processed = Math.max(0, Math.min(total, Number(pp.processed) || 0));
@@ -3598,6 +3641,57 @@ const renderGeneralSettingsUI = ()=>{
     if (settingAgentActivityMaxTokens) settingAgentActivityMaxTokens.disabled = !isSuper || normalizeAgentActivityMode(state.ui.agentActivityMode) === 'full';
   } catch(_) {}
 };
+
+// User-message styling is a CSS-only change; keep the existing message DOM.
+function refreshUserMessageHighlight(){
+  chatMsgs?.classList.toggle('highlight-user-messages', !!state.ui.highlightUserMessages);
+}
+settingHighlightUserMessages?.addEventListener('change', async ()=>{
+  const previous = state.ui.highlightUserMessages;
+  state.ui.highlightUserMessages = !!settingHighlightUserMessages.checked;
+  settingHighlightUserMessages.disabled = true;
+  refreshUserMessageHighlight();
+  try { await api('settings_save', { highlight_user_messages: state.ui.highlightUserMessages ? 1 : 0 }); }
+  catch(err){
+    state.ui.highlightUserMessages = previous;
+    settingHighlightUserMessages.checked = previous;
+    refreshUserMessageHighlight();
+    console.error('Failed to save user message highlighting setting:', err);
+  } finally { settingHighlightUserMessages.disabled = false; }
+});
+
+// Repaint only code text, not the message tree (reasoning, controls, scroll state).
+function refreshSyntaxHighlighting(){
+  if (!state.ui.syntaxHighlighting) clearHighlights();
+  else for (const root of [chatMsgs, documentPreviewEl]) {
+    if (root) paintHighlights(root);
+  }
+}
+settingSyntaxHighlighting?.addEventListener('change', async ()=>{
+  const previous = state.ui.syntaxHighlighting;
+  state.ui.syntaxHighlighting = !!settingSyntaxHighlighting.checked;
+  settingSyntaxHighlighting.disabled = true;
+  refreshSyntaxHighlighting();
+  try { await api('settings_save', { syntax_highlighting: state.ui.syntaxHighlighting ? 1 : 0 }); }
+  catch(err){
+    state.ui.syntaxHighlighting = previous;
+    settingSyntaxHighlighting.checked = previous;
+    refreshSyntaxHighlighting();
+    console.error('Failed to save syntax highlighting setting:', err);
+  } finally { settingSyntaxHighlighting.disabled = false; }
+});
+
+settingAutoScroll?.addEventListener('change', async ()=>{
+  const previous = state.ui.autoScroll;
+  state.ui.autoScroll = !!settingAutoScroll.checked;
+  settingAutoScroll.disabled = true;
+  try { await api('settings_save', { auto_scroll: state.ui.autoScroll ? 1 : 0 }); }
+  catch(err){
+    state.ui.autoScroll = previous;
+    settingAutoScroll.checked = previous;
+    console.error('Failed to save auto-scroll setting:', err);
+  } finally { settingAutoScroll.disabled = false; }
+});
 
 settingToolSimpleMaxIters?.addEventListener('change', async ()=>{
   const isSuper = String(state.user?.role || 'user') === 'superadmin';
@@ -5615,20 +5709,331 @@ settingImageEditComfyAutodetect?.addEventListener('click', async ()=>{
     connTestResult.textContent = txt;
   };
 
+  function selectConnType(type){
+    if (connType) connType.value = ['chatgpt','claude'].includes(type) ? type : 'openai_compatible';
+    const isChatgpt = connType?.value === 'chatgpt';
+    const isClaude = connType?.value === 'claude';
+    connApiFields?.classList.toggle('hidden', isChatgpt || isClaude);
+    $('#conn-claude-fields')?.classList.toggle('hidden', !isClaude);
+    if (isClaude) refreshClaudeStatus(); else { ++claudeStatusEpoch; cancelClaudeLogin(); }
+    connChatgptFields?.classList.toggle('hidden', !isChatgpt);
+    if (connChatgptResult) { connChatgptResult.textContent=''; connChatgptResult.classList.add('hidden'); }
+  }
+  let claudeStatusEpoch = 0;
+  let claudeLogin = null;
+  function clearClaudeLoginPanel(){
+    $('#conn-claude-login-panel')?.classList.add('hidden');
+    const link=$('#conn-claude-login-link'); link?.classList.add('hidden'); link?.removeAttribute('href');
+    $('#conn-claude-code-panel')?.classList.add('hidden');
+    const code=$('#conn-claude-code'); if(code) code.value='';
+    const status=$('#conn-claude-code-status'); if(status) status.textContent='';
+    const send=$('#conn-claude-send-code'); if(send) send.disabled=false;
+  }
+  function cancelClaudeLogin(){
+    if (claudeLogin) { const login=claudeLogin; claudeLogin=null; login.controller.abort(); login.codeController?.abort(); }
+    clearClaudeLoginPanel();
+  }
+  function setClaudeLoginControls(st){
+    const canSign=!!(st.installed && st.profile_ready && st.compatible && !st.signed_in);
+    const sign=$('#conn-claude-signin'); sign?.classList.toggle('hidden',!canSign); if(sign) sign.disabled=false;
+    $('#conn-claude-add')?.classList.toggle('hidden',canSign);
+    const profile=$('#conn-claude-profile'); if(profile) profile.textContent=st.profile_dir?'Profile: '+st.profile_dir:'';
+    const cmd=$('#conn-claude-terminal-command'), box=$('#conn-claude-terminal');
+    const shQuote=v=>"'"+String(v).replace(/'/g,"'\"'\"'")+"'";
+    if (cmd && box) {
+      box.classList.toggle('hidden',!canSign && !st.profile_create_needed);
+      if (st.profile_create_needed && st.service_user && st.profile_dir) {
+        cmd.textContent='sudo install -d -m 0700 -o '+shQuote(st.service_user)+' '+shQuote(st.profile_dir);
+        $('#conn-claude-terminal-hint').textContent='The parent directory is not writable by PHP. Create the private profile directory once with administrator rights, then refresh.';
+      } else if (canSign) {
+        $('#conn-claude-terminal-hint').textContent='Terminal fallback (cancel any running login first): run the official CLI using this profile as the PHP service account.';
+        if (/^[A-Za-z]:[\\/]/.test(st.executable||'')) {
+          const psQuote=v=>"'"+String(v).replace(/'/g,"''")+"'";
+          cmd.textContent='$env:CLAUDE_CONFIG_DIR = '+psQuote(st.profile_dir)+'; & '+psQuote(st.executable)+' auth login';
+        } else {
+          cmd.textContent=(st.service_user?'sudo -u '+shQuote(st.service_user)+' -H ':'')+'env CLAUDE_CONFIG_DIR='+shQuote(st.profile_dir)+' '+shQuote(st.executable)+' auth login';
+        }
+      } else {cmd.textContent='';box.classList.add('hidden');}
+    }
+  }
+  function isClaudeLoginCurrent(login){return claudeLogin===login && login.epoch===claudeStatusEpoch && connType?.value==='claude';}
+  async function startClaudeLogin(){
+    if (claudeLogin) return;
+    const login={epoch:++claudeStatusEpoch,controller:new AbortController(),id:null,codeController:null};
+    claudeLogin=login; clearClaudeLoginPanel(); setClaudeButtons(false);
+    const result=$('#conn-claude-result'), sign=$('#conn-claude-signin'), refresh=$('#conn-claude-refresh');
+    sign.disabled=true; refresh.disabled=true; result.classList.remove('ok','err'); result.textContent='Starting Claude Code sign-in…';
+    let completed=false;
+    try {
+      const response=await fetch('api.php?action=claude_login',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',cache:'no-store',signal:login.controller.signal});
+      if (!response.ok || !(response.headers.get('content-type')||'').includes('text/event-stream')) {
+        const failure=await response.json().catch(()=>({})); throw new Error(failure.error||'Could not start Claude Code sign-in.');
+      }
+      const reader=response.body.getReader(), decoder=new TextDecoder(); let buffer='';
+      const event=frame=>{
+        const line=frame.split('\n').find(line=>line.startsWith('data: ')); if(!line) return;
+        const msg=JSON.parse(line.slice(6)); if(!isClaudeLoginCurrent(login)) return;
+        if(msg.type==='error') throw new Error(msg.error||'Claude Code sign-in failed.');
+        if(msg.type==='status') result.textContent=msg.message;
+        if(msg.type==='ready') {
+          // The server also validates the authorization host and path.
+          const url=new URL(msg.url);
+          if(url.protocol!=='https:' || !['claude.ai','claude.com','www.claude.com','platform.claude.com','console.anthropic.com','auth.claude.com','auth.anthropic.com'].includes(url.hostname) || url.username || url.password || url.port) throw new Error('Unexpected Claude sign-in URL.');
+          login.id=msg.login_id;
+          const link=$('#conn-claude-login-link'); link.href=url.href; link.classList.remove('hidden');
+          $('#conn-claude-login-panel').classList.remove('hidden');
+          $('#conn-claude-code-panel').classList.toggle('hidden',!msg.code_supported);
+          if (!msg.code_supported) $('#conn-claude-code-status').textContent='Manual code relay is unavailable; use the terminal fallback if necessary.';
+          result.textContent='Waiting for sign-in at Anthropic…';
+        }
+        if(msg.type==='done') completed=true;
+      };
+      try {
+        while(true){
+          const chunk=await reader.read(); if(chunk.done) break;
+          buffer+=decoder.decode(chunk.value,{stream:true});
+          let end; while((end=buffer.indexOf('\n\n'))>=0){event(buffer.slice(0,end));buffer=buffer.slice(end+2);}
+          if(buffer.length>131072) throw new Error('Invalid Claude login stream.');
+        }
+        buffer+=decoder.decode(); if(buffer.trim())event(buffer);
+      } finally {await reader.cancel().catch(()=>{});}
+      if(!completed) throw new Error('Claude sign-in stream ended before confirmation. Refresh to check the status.');
+    } catch(e) {
+      completed=false;
+      if(isClaudeLoginCurrent(login)){result.classList.add('err');result.textContent=String(e?.message||e);}
+    } finally {
+      if(isClaudeLoginCurrent(login)) {
+        cancelClaudeLogin(); refresh.disabled=false; sign.disabled=false;
+        if(completed) await connectClaude();
+      }
+    }
+  }
+  $('#conn-claude-signin')?.addEventListener('click',startClaudeLogin);
+  $('#conn-claude-send-code')?.addEventListener('click',async()=>{
+    const login=claudeLogin, input=$('#conn-claude-code'), button=$('#conn-claude-send-code'), status=$('#conn-claude-code-status');
+    if(!login?.id || !isClaudeLoginCurrent(login) || login.codeController) return;
+    const code=input.value.trim(); if(!code) return;
+    input.value=''; button.disabled=true; status.textContent='Submitting code…';
+    const controller=new AbortController(); login.codeController=controller;
+    const timer=setTimeout(()=>controller.abort(),8000);
+    try {
+      await api('claude_login_code',{login_id:login.id,code},{signal:controller.signal});
+      if(isClaudeLoginCurrent(login)) status.textContent='Code sent. Waiting for Claude Code…';
+    } catch(e){
+      if(isClaudeLoginCurrent(login)) {
+        status.textContent=e.name==='AbortError'?'Code submission timed out. If this server handles only one request at a time, cancel and use the terminal fallback under Diagnostics.':String(e?.message||e);
+        button.disabled=false;
+      }
+    } finally { clearTimeout(timer);login.codeController=null; }
+  });
+  function setClaudeButtons(enabled){
+    for (const id of ['conn-claude-test','conn-claude-add']) {
+      const button=$('#'+id); if (button) button.disabled=!enabled;
+    }
+  }
+  async function refreshClaudeStatus(){
+    cancelClaudeLogin();
+    const refresh=$('#conn-claude-refresh'); if(refresh) refresh.disabled=false;
+    const signin=$('#conn-claude-signin'); signin?.classList.add('hidden');
+    $('#conn-claude-terminal')?.classList.add('hidden');
+    const profile=$('#conn-claude-profile');if(profile)profile.textContent='';
+    $('#conn-claude-add')?.classList.remove('hidden');
+    const epoch=++claudeStatusEpoch;
+    const result=$('#conn-claude-result');
+    if (!result) return;
+    setClaudeButtons(false); result.classList.remove('ok','err'); result.textContent='Checking Claude…';
+    try {
+      const st=await api('claude_status',{});
+      if (epoch!==claudeStatusEpoch || connType?.value!=='claude') return;
+      const ready=!!(st.compatible && st.signed_in);
+      result.classList.toggle('ok',ready); result.classList.toggle('err',!ready);
+      result.textContent=ready?'Ready · Claude Code '+st.version:(st.installed?'Claude Code '+st.version+'\n':'')+(st.message||'Claude is not ready.');
+      setClaudeButtons(ready); setClaudeLoginControls(st);
+    } catch(e) { if (epoch===claudeStatusEpoch) { result.classList.add('err'); result.textContent=String(e?.message||e); } }
+  }
+  $('#conn-claude-refresh')?.addEventListener('click',refreshClaudeStatus);
+  async function testClaude(){
+    const epoch=++claudeStatusEpoch, result=$('#conn-claude-result');
+    setClaudeButtons(false); result.classList.remove('ok','err'); result.textContent='Testing Claude model…';
+    try {const r=await api('claude_test',{}); if (epoch===claudeStatusEpoch) { result.classList.add('ok'); result.textContent='Connection test passed ('+r.model+').'; }}
+    catch(e){if (epoch===claudeStatusEpoch) { result.classList.add('err'); result.textContent=String(e?.message||e); }}
+    finally {if (epoch===claudeStatusEpoch) setClaudeButtons(true);}
+  }
+  $('#conn-claude-test')?.addEventListener('click',testClaude);
+  let claudeConnecting = false;
+  async function connectClaude(){
+    if (claudeConnecting || connType?.value!=='claude') return;
+    claudeConnecting=true;
+    const epoch=++claudeStatusEpoch, result=$('#conn-claude-result');
+    const refresh=$('#conn-claude-refresh'), cancel=$('#conn-claude-cancel');
+    const add=$('#conn-claude-add');
+    $('#conn-claude-signin')?.classList.add('hidden');
+    add?.classList.remove('hidden');
+    setClaudeButtons(false); refresh.disabled=true; cancel.disabled=true;
+    result.classList.remove('ok','err'); result.textContent='Connecting Claude Code…';
+    try {
+      await api('claude_connect',{});
+    } catch(e) {
+      if (epoch===claudeStatusEpoch) {
+        result.classList.add('err');
+        result.textContent='Could not add Claude connection: '+String(e?.message||e)+'. Use Add connection to retry.';
+        setClaudeButtons(true);
+      }
+      return;
+    } finally {
+      claudeConnecting=false; refresh.disabled=false; cancel.disabled=false;
+    }
+    const current=epoch===claudeStatusEpoch && connType?.value==='claude';
+    if (current) {connForm.classList.add('hidden'); resetConnForm();}
+    try {await renderConnections(); await refreshModels();}
+    catch(e) {if (current) alert('Claude Code was connected, but the connection list could not be refreshed. Reload the page.'); return;}
+    if (current) alert('Connected Claude Code.');
+  }
+  $('#conn-claude-add')?.addEventListener('click',connectClaude);
+  $('#conn-claude-cancel')?.addEventListener('click',()=>{
+    if(claudeLogin){++claudeStatusEpoch;cancelClaudeLogin();$('#conn-claude-refresh').disabled=false;$('#conn-claude-signin').disabled=false;$('#conn-claude-result').textContent='Sign-in cancelled. You can try again or use Diagnostics.';return;}
+    ++claudeStatusEpoch;cancelClaudeLogin();connForm.classList.add('hidden');resetConnForm();
+  });
+  connType?.addEventListener('change', ()=>selectConnType(connType.value));
   function resetConnForm(){
     connId.value=''; connLabel.value=''; if(connPrefix) connPrefix.value=''; connUrl.value=''; connKey.value=''; connHeaders.value=''; connNotes.value='';
+    if (connChatgptCallback) connChatgptCallback.value='';
+    connChatgptReturn?.classList.add('hidden');
+    connChatgptManualTrigger?.classList.add('hidden');
+    connChatgptOpen?.classList.add('hidden');
+    if (connChatgptOpen) connChatgptOpen.removeAttribute('href');
+    if (connTypeField) connTypeField.classList.remove('hidden');
+    selectConnType('openai_compatible');
     connForm.dataset.enabled = '1';
     clearConnTest();
   }
+  let chatgptPending = null;
+  let chatgptPollTimer = null;
+  let chatgptFallbackTimer = null;
+  let chatgptLoginTab = null;
+  let chatgptPollBusy = false;
+  const localChatgptBrowser = ['127.0.0.1','localhost'].includes(location.hostname.toLowerCase());
+  function clearChatgptTimers(){
+    if (chatgptPollTimer !== null) { clearInterval(chatgptPollTimer); chatgptPollTimer=null; }
+    if (chatgptFallbackTimer !== null) { clearTimeout(chatgptFallbackTimer); chatgptFallbackTimer=null; }
+  }
+  function closeChatgptPopup(){ connChatgptRemoteModal?.classList.add('hidden'); }
+  function openChatgptPopup(isFallback=false){
+    if (!connChatgptRemoteModal) return;
+    connChatgptRemoteModal.classList.remove('hidden');
+    if (connChatgptModalIntro) connChatgptModalIntro.textContent = isFallback
+      ? 'The automatic local callback has not completed yet. If the browser shows a connection error, you can finish sign-in manually without installing anything:'
+      : 'This LocalLightChat installation is accessed through a network address or remote domain. OpenAI redirects to the computer running your browser, so a server-side loopback listener cannot receive it. You can still connect through the web interface:';
+    connChatgptModalActions?.classList.toggle('hidden', !!chatgptPending);
+    connChatgptReturn?.classList.toggle('hidden', !chatgptPending);
+    if (connChatgptModalResult) connChatgptModalResult.classList.add('hidden');
+  }
+  $('#conn-chatgpt-modal-close')?.addEventListener('click',closeChatgptPopup);
+  $('#conn-chatgpt-modal-cancel')?.addEventListener('click',closeChatgptPopup);
+  $('#conn-chatgpt-modal-backdrop')?.addEventListener('click',closeChatgptPopup);
+  connChatgptCancel?.addEventListener('click',()=>{clearChatgptTimers();chatgptPending=null;closeChatgptPopup();connForm.classList.add('hidden');resetConnForm();});
+  connChatgptManualTrigger?.addEventListener('click',()=>openChatgptPopup(true));
+  function showChatgptResult(message, error=false){
+    if (!connChatgptResult) return;
+    connChatgptResult.classList.remove('hidden');
+    connChatgptResult.classList.toggle('err',error);
+    connChatgptResult.classList.toggle('ok',!error);
+    connChatgptResult.textContent=message;
+  }
+  function showChatgptModalResult(message,error=false){
+    if (!connChatgptModalResult) return;
+    connChatgptModalResult.classList.remove('hidden');
+    connChatgptModalResult.classList.toggle('err',error);
+    connChatgptModalResult.classList.toggle('ok',!error);
+    connChatgptModalResult.textContent=message;
+  }
+  async function chatgptConnected(label){
+    clearChatgptTimers(); chatgptPending=null;
+    try { if (chatgptLoginTab && !chatgptLoginTab.closed) chatgptLoginTab.close(); }catch(_){ }
+    chatgptLoginTab=null;
+    closeChatgptPopup();
+    connForm.classList.add('hidden'); resetConnForm();
+    await renderConnections(); await refreshModels();
+    alert(`Connected ${label||'ChatGPT'}.`);
+  }
+  async function pollChatgptStatus(){
+    if (!chatgptPending || !chatgptPending.automatic || chatgptPollBusy) return;
+    chatgptPollBusy=true;
+    const attempt=chatgptPending.attempt;
+    try {
+      const result=await api('chatgpt_auth_status',{attempt});
+      if (!chatgptPending || chatgptPending.attempt!==attempt) return;
+      if (result.status==='completed') {await chatgptConnected(result.label);return;}
+      if (result.status==='failed' || result.status==='expired'){
+        clearChatgptTimers();
+        showChatgptResult(result.error||'ChatGPT login expired or failed. Start again, or finish manually.',true);
+        connChatgptManualTrigger?.classList.remove('hidden');
+      }
+    } catch(e) { /* Keep waiting: brief disconnects must not invalidate an OAuth attempt. */ }
+    finally {chatgptPollBusy=false;}
+  }
+  async function startChatgptAuthorization(){
+    if (!state.perms.canCreateConnections) return;
+    const tab=window.open('about:blank','_blank');
+    if (tab) { tab.opener=null; tab.document.title='Connecting ChatGPT'; tab.document.body.textContent='Opening ChatGPT authorization…'; }
+    chatgptLoginTab=tab;
+    connChatgptStart.disabled=true;
+    if (connChatgptModalStart) connChatgptModalStart.disabled=true;
+    showChatgptResult('Preparing secure ChatGPT authorization…');
+    try {
+      clearChatgptTimers(); chatgptPending=null;
+      const result=await api('chatgpt_auth_start',{});
+      const url=result.authorization_url;
+      if (typeof url!=='string' || !url.startsWith('https://auth.openai.com/')) throw new Error('Unexpected authorization URL');
+      chatgptPending={attempt:result.attempt,automatic:!!result.automatic};
+      if (connChatgptCallback) connChatgptCallback.value='';
+      if (connChatgptOpen) {connChatgptOpen.href=url; connChatgptOpen.classList.remove('hidden');}
+      if (tab && !tab.closed) tab.location.replace(url);
+      if (result.automatic){
+        closeChatgptPopup();
+        connChatgptManualTrigger?.classList.add('hidden');
+        showChatgptResult('Complete sign-in in the new tab. The connection will appear here automatically.');
+        chatgptPollTimer=setInterval(pollChatgptStatus,1200);
+        // Manual fallback remains available even if the local listener is not configured.
+        chatgptFallbackTimer=setTimeout(()=>connChatgptManualTrigger?.classList.remove('hidden'),12000);
+      } else {
+        openChatgptPopup();
+        showChatgptModalResult('Approve ChatGPT access in the new tab, then paste its final address here.');
+        showChatgptResult('ChatGPT sign-in opened. Complete the manual callback in the dialog.');
+      }
+    } catch(e) {
+      if (tab && !tab.closed) tab.close();
+      showChatgptResult('Unable to start sign-in: '+(e?.message||String(e)),true);
+      showChatgptModalResult('Unable to start sign-in: '+(e?.message||String(e)),true);
+    } finally { connChatgptStart.disabled=false; if (connChatgptModalStart) connChatgptModalStart.disabled=false; }
+  }
+  connChatgptStart?.addEventListener('click',()=>{
+    if (!localChatgptBrowser) {openChatgptPopup();return;}
+    startChatgptAuthorization();
+  });
+  connChatgptModalStart?.addEventListener('click',startChatgptAuthorization);
+  connChatgptFinish?.addEventListener('click',async()=>{
+    const callback_url=String(connChatgptCallback?.value||'').trim();
+    if (!callback_url){showChatgptModalResult('Paste the complete callback URL from the authorization tab first.',true);return;}
+    connChatgptFinish.disabled=true;
+    showChatgptModalResult('Verifying ChatGPT authorization…');
+    try {
+      const result=await api('chatgpt_auth_finish',{callback_url});
+      await chatgptConnected(result.label);
+    } catch(e) {
+      showChatgptModalResult('Connection failed: '+(e?.message||String(e)),true);
+    } finally {connChatgptFinish.disabled=false;}
+  });
   connAddBtn?.addEventListener('click', ()=>{
     if (!state.perms.canCreateConnections) return;
     resetConnForm();
     connForm.classList.remove('hidden');
     connLabel.focus();
   });
-  connCancel?.addEventListener('click', ()=>{ connForm.classList.add('hidden'); resetConnForm(); });
+  connCancel?.addEventListener('click', ()=>{ clearChatgptTimers();chatgptPending=null;closeChatgptPopup();connForm.classList.add('hidden'); resetConnForm(); });
 
   connForm?.addEventListener('keydown', (e)=>{
+    if (connType?.value === 'chatgpt') return;
     if (e.key === 'Enter' && e.target && e.target.tagName !== 'TEXTAREA') {
       e.preventDefault();
       connSaveBtn?.click();
@@ -5711,6 +6116,7 @@ settingImageEditComfyAutodetect?.addEventListener('click', async ()=>{
     if (!it) return;
     const readonly = !!it.readonly;
     if (readonly && (cmd==='toggle' || cmd==='edit' || cmd==='delete' || cmd==='reveal')) return;
+    if (['chatgpt','claude'].includes(it.connection_type) && (cmd === 'edit' || cmd === 'reveal')) return;
     if (cmd==='toggle'){
       const enabled = (it.enabled==null ? 1 : Number(it.enabled)) === 1 ? 0 : 1;
       await api('conn_set_enabled', {id, enabled});
@@ -5724,7 +6130,8 @@ settingImageEditComfyAutodetect?.addEventListener('click', async ()=>{
     }
     if (cmd==='edit'){
       connForm.classList.remove('hidden');
-      clearConnTest();
+      clearConnTest(); selectConnType('openai_compatible');
+      if (connTypeField) connTypeField.classList.add('hidden');
       connForm.dataset.enabled = (Number(it.enabled)===0 ? '0' : '1');
       connId.value=it.id; connLabel.value=it.label||''; if(connPrefix) connPrefix.value=it.prefix||''; connUrl.value=it.base_url||''; connKey.value=it.api_key||''; connHeaders.value=it.headers||''; connNotes.value=it.notes||'';
       connLabel.focus();
@@ -5757,6 +6164,17 @@ settingImageEditComfyAutodetect?.addEventListener('click', async ()=>{
 
     state.perms.canCreateConnections = !!res.can_create_connections;
     state.perms.inheritGlobalConnections = !!res.inherit_global_connections;
+    const chatgptOption=connType?.querySelector('option[value="chatgpt"]');
+    if (chatgptOption) { chatgptOption.disabled = !res.chatgpt_enabled; chatgptOption.hidden = !res.chatgpt_enabled; }
+    const claudeOption=connType?.querySelector('option[value="claude"]');
+    if (claudeOption) {claudeOption.disabled=!res.claude_available;claudeOption.hidden=!res.claude_available;}
+    const connectionsDescription = document.querySelector('#tab-connections .panel-header p');
+    if (connectionsDescription) connectionsDescription.textContent = res.chatgpt_enabled
+      ? 'Manage OpenAI-compatible endpoints and personal ChatGPT subscriptions.'
+      : 'Manage OpenAI-compatible API endpoints.';
+    if (res.claude_available && connectionsDescription) connectionsDescription.textContent += ' Claude Code CLI can be added as a shared server connection.';
+    if (!res.claude_available && connType?.value==='claude') selectConnType('openai_compatible');
+    if (!res.chatgpt_enabled && connType?.value==='chatgpt') selectConnType('openai_compatible');
     connAddBtn?.classList.toggle('hidden', !state.perms.canCreateConnections);
     if (!state.perms.canCreateConnections) connForm?.classList.add('hidden');
 
@@ -5768,7 +6186,9 @@ settingImageEditComfyAutodetect?.addEventListener('click', async ()=>{
     connEmpty.classList.add('hidden');
     for (const it of state.connections){
       const enabled = (it.enabled==null ? 1 : Number(it.enabled)) === 1;
-      const scope = String(it.scope || '');
+      const isChatgpt = it.connection_type === 'chatgpt';
+      const isClaude = it.connection_type === 'claude';
+      const scope = isChatgpt ? 'private' : String(it.scope || '');
       const readonly = !!it.readonly;
       const scopeBadge = scope==='global' ? '<span class="model-badge">global</span>' : (scope==='private' ? '<span class="model-badge">privat</span>' : '');
       const card = document.createElement('div');
@@ -5777,23 +6197,23 @@ settingImageEditComfyAutodetect?.addEventListener('click', async ()=>{
         <div class="conn-card-head">
           <div>
             <div class="conn-title">${esc(it.label||'(ohne Namen)')} ${scopeBadge} ${enabled?'<span class="model-badge">enabled</span>':'<span class="model-badge">disabled</span>'} ${readonly?'<span class="model-badge">readonly</span>':''}</div>
-            <div class="conn-sub">${esc(it.base_url||'—')}</div>
+            <div class="conn-sub">${isChatgpt ? 'ChatGPT Subscription · Personal OAuth' : isClaude ? 'Claude Code CLI · Local server' : esc(it.base_url||'—')}</div>
             ${it.prefix?`<div class="muted" style="margin-top:4px;">Prefix: <span class="mono">${esc(it.prefix)}</span></div>`:''}
           </div>
           <div class="conn-actions">
             ${readonly ? '' : `
               <button class="btn ${enabled?'btn-ghost':'btn-primary'}" data-cmd="toggle" data-id="${it.id}">${enabled?'Disable':'Enable'}</button>
-              <button class="btn btn-ghost" data-cmd="edit" data-id="${it.id}">Edit</button>
+              ${(isChatgpt||isClaude)?'':`<button class="btn btn-ghost" data-cmd="edit" data-id="${it.id}">Edit</button>`}
               <button class="btn btn-danger" data-cmd="delete" data-id="${it.id}">Delete</button>
             `}
           </div>
         </div>
         <div class="conn-card-body">
-          <span class="key-pill">
+          ${isClaude ? `<span class="key-pill">Authentication managed by Claude Code · LLC tools</span>` : isChatgpt ? `<span class="key-pill">Plan usage · OAuth credentials stored privately on server</span>` : `<span class="key-pill">
             <span>Key:</span>
             <span class="key-text" data-id="${it.id}" data-masked="true">${readonly ? '—' : maskKey(it.api_key)}</span>
             ${readonly ? '' : `<button class="key-btn" data-cmd="reveal" data-id="${it.id}">Show</button>`}
-          </span>
+          </span>`}
           ${it.notes?`<div class="muted" style="margin-top:6px">${esc(it.notes)}</div>`:''}
         </div>
       `;
@@ -6996,16 +7416,24 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
       documentPreviewEl.classList.toggle('markdown-preview', mode === 'preview');
       documentPreviewEl.classList.toggle('raw-preview', mode !== 'preview');
       if (!doc) {
+        if (state.ui.syntaxHighlighting) clearHighlights(documentPreviewEl);
         documentPreviewEl.textContent = 'Document mode is on. Ask the model to create one or more documents, then pick the active file here.';
       } else if (mode === 'preview') {
         const renderedMarkdown = md(renderDoc.content || '');
-        documentPreviewEl.innerHTML = renderedMarkdown || '<p class="muted">Empty document.</p>';
+        if (state.ui.syntaxHighlighting) {
+          const template = document.createElement('template');
+          template.innerHTML = renderedMarkdown || '<p class="muted">Empty document.</p>';
+          reuseHighlightedCodes(documentPreviewEl,template.content,true);
+          documentPreviewEl.replaceChildren(template.content);
+          paintHighlights(documentPreviewEl);
+        } else documentPreviewEl.innerHTML = renderedMarkdown || '<p class="muted">Empty document.</p>';
         // The shared chat renderer includes per-code-block controls. The document
         // panel already has document-level copy/download controls, so avoid a
         // second set of controls inside the preview itself.
         documentPreviewEl.querySelectorAll('.code-copy,.code-download,.code-preview').forEach(el=>el.remove());
         scheduleFitMermaid(documentPreviewEl);
       } else {
+        if (state.ui.syntaxHighlighting) clearHighlights(documentPreviewEl);
         documentPreviewEl.textContent = String(renderDoc.content || '');
       }
     }
@@ -7580,6 +8008,75 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
 
 
   const mcpTestState = new Map();
+  const mcpToolDiscovery = new Map();
+  let mcpEditorDraft = null;
+
+  function mcpToolNames(raw){
+    return Array.isArray(raw) ? [...new Set(raw.filter(name=>typeof name==='string' && name.trim()!==''))] : [];
+  }
+  function mcpToolEnabled(server, name){
+    return server.allowed_tools == null || server.allowed_tools.includes(name);
+  }
+  function mcpToolSignature(server){
+    const {allowed_tools, known_tools, ...connection} = mcpNormalizeServer(server);
+    return JSON.stringify(connection);
+  }
+  function mcpDiscoveredTools(server){
+    const entry = mcpToolDiscovery.get(mcpServerKey(server));
+    return entry?.signature === mcpToolSignature(server) ? entry.tools : null;
+  }
+  function mcpToolSelection(server, names, selected){
+    // Keep permissions for tools that are temporarily absent from tools/list.
+    const visible = new Set(names);
+    return [...new Set([...(server.allowed_tools || []).filter(name=>!visible.has(name)), ...selected])];
+  }
+  function mcpEditorToolSummary(draft){
+    const names = draft.tools === null ? draft.known_tools : draft.tools.map(tool=>tool.name);
+    const count = names.filter(name=>mcpToolEnabled(draft,name)).length;
+    return names.length || draft.tools !== null
+      ? `${count} of ${names.length} enabled${draft.tools === null ? ' · Last known' : ''}`
+      : (draft.allowed_tools === null ? 'All allowed' : `${draft.allowed_tools.length} allowed`);
+  }
+  function mcpRenderEditorTools(){
+    const draft = mcpEditorDraft;
+    if (!draft || !mcpEditorToolsBody) return;
+    const tools = draft.tools;
+    const disabled = draft.busy ? 'disabled' : '';
+    const scrollTop = mcpEditorToolsBody.querySelector('.mcp-tool-list')?.scrollTop || 0;
+    if (mcpEditorToolsSummary) mcpEditorToolsSummary.textContent = mcpEditorToolSummary(draft);
+    mcpEditorToolsBody.innerHTML = `<div class="mcp-tool-controls">
+      <button class="btn btn-ghost" type="button" data-mcp-tool-cmd="load" ${disabled}>${tools===null?'Load tools':'Refresh tools'}</button>
+      ${tools!==null && tools.length ? `<button class="btn btn-ghost" type="button" data-mcp-tool-cmd="select" ${disabled}>Select all</button><button class="btn btn-ghost" type="button" data-mcp-tool-cmd="clear" ${disabled}>Deselect all</button>` : ''}
+      ${tools!==null ? `<button class="btn btn-ghost" type="button" data-mcp-tool-cmd="reset" ${draft.allowed_tools===null?'disabled':disabled}>Allow all (including new)</button>` : ''}
+      </div>
+      ${tools===null ? '<div class="hint">Load tools from the server to change permissions. Saved permissions remain in effect when it is offline.</div>' : `
+      <div class="mcp-tool-list">${tools.map(tool=>`<label class="mcp-check-row mcp-tool-row"><input type="checkbox" data-mcp-tool-name="${esc(tool.name)}" ${mcpToolEnabled(draft,tool.name)?'checked':''} ${disabled}/><span><strong>${esc(tool.name)}</strong>${tool.description?`<small>${esc(tool.description)}</small>`:''}</span></label>`).join('') || '<div class="hint">No tools returned by this server.</div>'}</div>
+      <div class="hint">Disabled tools cannot be called by the agent. A restricted selection also disables future new tools. Changes are applied with Save server.</div>`}`;
+    const list = mcpEditorToolsBody.querySelector('.mcp-tool-list');
+    if (list) list.scrollTop = scrollTop;
+  }
+  function mcpSetEditorToolSelection(selected, render=true){
+    const draft = mcpEditorDraft;
+    if (!draft || draft.busy || draft.tools === null) return;
+    draft.allowed_tools = mcpToolSelection(draft,draft.tools.map(tool=>tool.name),selected);
+    if (render) mcpRenderEditorTools();
+    else {
+      if (mcpEditorToolsSummary) mcpEditorToolsSummary.textContent = mcpEditorToolSummary(draft);
+      const reset = mcpEditorToolsBody?.querySelector('[data-mcp-tool-cmd="reset"]');
+      if (reset) reset.disabled = false;
+    }
+  }
+  function mcpInvalidateEditorTools(){
+    const draft = mcpEditorDraft;
+    if (!draft || draft.tools === null) return;
+    let signature;
+    try { signature = mcpToolSignature(collectMcpEditorServer()); } catch(_) {}
+    if (signature !== draft.signature) {
+      draft.tools = null;
+      draft.signature = null;
+      mcpRenderEditorTools();
+    }
+  }
   let mcpEditorIdWasEdited = false;
 
   function mcpClamp(value, min, max, fallback){
@@ -7623,7 +8120,9 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
       timeout_sec: mcpNormalizeTimeoutSec(server?.timeout_sec, 3600),
       max_response_bytes: mcpClamp(server?.max_response_bytes, 65536, 64*1024*1024, 32*1024*1024),
       follow_exec_jobs: server?.follow_exec_jobs !== false,
-      protocol_version: String(server?.protocol_version || '2025-11-25').trim() || '2025-11-25'
+      protocol_version: String(server?.protocol_version || '2025-11-25').trim() || '2025-11-25',
+      allowed_tools: server?.allowed_tools == null ? null : mcpToolNames(server.allowed_tools),
+      known_tools: mcpToolNames(server?.known_tools)
     };
   }
   function mcpCurrentServers(){
@@ -7781,6 +8280,7 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
       state.webtools.mcp_servers = defaultMcpServerIds();
     }
     for (const key of Array.from(mcpTestState.keys())) if (!valid.has(key)) mcpTestState.delete(key);
+    for (const key of mcpToolDiscovery.keys()) if (!valid.has(key)) mcpToolDiscovery.delete(key);
     mcpSetPageStatus(message, 'ok');
     renderMcpSettingsUI();
     renderWebTools();
@@ -7874,6 +8374,13 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
     mcpSetAuthEnabled(String(server.token || '') !== '');
     mcpRenderHeaders(server.headers);
     mcpClearEditorResult();
+    const tools = editing ? mcpDiscoveredTools(server) : null;
+    mcpEditorDraft = {allowed_tools:server.allowed_tools,known_tools:tools===null?server.known_tools:tools.map(tool=>tool.name),
+      tools,signature:tools===null?null:mcpToolSignature(server),busy:false};
+    if (mcpEditorTools) mcpEditorTools.open = false;
+    if (mcpEditorTest) mcpEditorTest.disabled = false;
+    if (mcpEditorSave) mcpEditorSave.disabled = false;
+    mcpRenderEditorTools();
     mcpEditorIdWasEdited = editing;
     const title = $('#mcp-editor-title');
     if (title) title.textContent = editing ? 'Edit MCP Server' : 'Add MCP Server';
@@ -7882,6 +8389,7 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
     window.setTimeout(()=>mcpEditName?.focus(),0);
   }
   function closeMcpEditor(){
+    mcpEditorDraft = null;
     mcpEditorModal?.classList.add('hidden');
     mcpEditorModal?.setAttribute('aria-hidden','true');
     mcpClearEditorResult();
@@ -7918,40 +8426,78 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
       timeout_sec:mcpNormalizeTimeoutSec(mcpEditTimeout?.value,3600),
       max_response_bytes:maxMb*1024*1024,
       follow_exec_jobs:mcpEditFollowExecJobs ? !!mcpEditFollowExecJobs.checked : true,
-      protocol_version:String(mcpEditProtocol?.value || '2025-11-25').trim() || '2025-11-25'
+      protocol_version:String(mcpEditProtocol?.value || '2025-11-25').trim() || '2025-11-25',
+      allowed_tools:mcpEditorDraft?.allowed_tools ?? null,
+      known_tools:mcpEditorDraft?.known_tools ?? []
     });
   }
   async function testMcpServer(server, {editor=false}={}){
     const key = mcpServerKey(server);
+    const draft = editor ? mcpEditorDraft : null;
+    if (editor ? (!draft || draft.busy) : mcpTestState.get(key)?.busy) return;
+    const signature = mcpToolSignature(server);
     if (editor) {
+      draft.busy = true;
       if (mcpEditorTest) mcpEditorTest.disabled = true;
+      if (mcpEditorSave) mcpEditorSave.disabled = true;
       mcpSetEditorResult('ok',['Testing connection…']);
+      mcpRenderEditorTools();
     } else {
-      mcpTestState.set(key,{ok:true,text:'Testing connection…'});
+      mcpToolDiscovery.delete(key);
+      mcpTestState.set(key,{ok:true,busy:true,text:'Testing connection…'});
       renderMcpSettingsUI();
     }
     try {
       const result = await api('mcp_test',{server});
-      const tools = Array.isArray(result.tools) ? result.tools.map(tool=>String(tool?.name || '')).filter(Boolean) : [];
+      if (!Array.isArray(result.tools)) throw new Error('Invalid MCP tool list.');
+      const seen = new Set();
+      const discovered = result.tools.filter(tool=>typeof tool?.name==='string' && tool.name.trim()!=='' && !seen.has(tool.name) && seen.add(tool.name));
       const line = `${Number(result.tool_count || 0)} tools · ${Number(result.duration_ms || 0)} ms · protocol ${String(result.protocol_version || server.protocol_version)}`;
-      mcpTestState.set(key,{ok:true,text:`Connected: ${line}`});
       if (editor) {
-        const lines = [`Connected: ${line}`];
-        if (tools.length) lines.push(`Tools: ${tools.slice(0,12).join(', ')}${tools.length>12?' …':''}`);
-        mcpSetEditorResult('ok',lines);
+        if (mcpEditorDraft !== draft) return result;
+        let currentSignature;
+        try { currentSignature = mcpToolSignature(collectMcpEditorServer()); } catch(_) {}
+        if (currentSignature !== signature) {
+          draft.tools = null;
+          draft.signature = null;
+          mcpSetEditorResult('err',['Connection settings changed. Load tools again.']);
+          return result;
+        }
+        draft.tools = discovered;
+        draft.signature = signature;
+        draft.known_tools = discovered.map(tool=>tool.name);
+        mcpToolDiscovery.set(key,{signature,tools:discovered});
+        mcpSetEditorResult('ok',[`Connected: ${line}`]);
+      } else {
+        mcpToolDiscovery.set(key,{signature,tools:discovered});
+        mcpTestState.set(key,{ok:true,text:`Connected: ${line}`});
+        mcpSetPageStatus(`${mcpServerTitle(server)} connected successfully.`, 'ok');
+        renderMcpSettingsUI();
       }
-      mcpSetPageStatus(`${mcpServerTitle(server)} connected successfully.`, 'ok');
-      renderMcpSettingsUI();
       return result;
     } catch(ex) {
       const message = String(ex?.message || ex || 'Connection failed.');
-      mcpTestState.set(key,{ok:false,text:`Connection failed: ${message}`});
-      if (editor) mcpSetEditorResult('err',[`Connection failed: ${message}`]);
-      mcpSetPageStatus(`${mcpServerTitle(server)}: ${message}`, 'err');
-      renderMcpSettingsUI();
+      if (editor) {
+        if (mcpEditorDraft === draft) {
+          if (mcpToolDiscovery.get(key)?.signature === signature) mcpToolDiscovery.delete(key);
+          draft.tools = null;
+          draft.signature = null;
+          mcpSetEditorResult('err',[`Connection failed: ${message}`]);
+        }
+      } else {
+        mcpToolDiscovery.delete(key);
+        mcpTestState.set(key,{ok:false,text:`Connection failed: ${message}`});
+        mcpSetPageStatus(`${mcpServerTitle(server)}: ${message}`, 'err');
+        renderMcpSettingsUI();
+      }
       throw ex;
     } finally {
-      if (editor && mcpEditorTest) mcpEditorTest.disabled = false;
+      if (editor && mcpEditorDraft === draft) {
+        draft.busy = false;
+        if (mcpEditorTest) mcpEditorTest.disabled = false;
+        if (mcpEditorSave) mcpEditorSave.disabled = false;
+        mcpRenderEditorTools();
+      }
     }
   }
   async function testMcpServersFromSettings(){
@@ -8955,6 +9501,7 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
     if (!button) return;
     button.closest('.mcp-header-row')?.remove();
     mcpRefreshHeaderEmpty();
+    mcpInvalidateEditorTools();
   });
   mcpTokenReveal?.addEventListener('click',()=>{
     if (!mcpEditToken) return;
@@ -8968,26 +9515,57 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
     if (mcpEditorIdWasEdited || !mcpEditId) return;
     mcpEditId.value=mcpServerKey({id:mcpEditName.value});
   });
-  mcpEditorTest?.addEventListener('click',async()=>{
-    try { await testMcpServer(collectMcpEditorServer(),{editor:true}); }
-    catch(_) { /* rendered in editor */ }
+  mcpEditorModal?.addEventListener('input',mcpInvalidateEditorTools);
+  mcpEditorModal?.addEventListener('change',mcpInvalidateEditorTools);
+  async function mcpLoadEditorTools(){
+    let server;
+    try { server = collectMcpEditorServer(); }
+    catch(ex) { mcpSetEditorResult('err',[String(ex?.message || ex)]); return; }
+    try { await testMcpServer(server,{editor:true}); } catch(_) { /* rendered in editor */ }
+  }
+  mcpEditorTest?.addEventListener('click',mcpLoadEditorTools);
+  mcpEditorToolsBody?.addEventListener('change',(event)=>{
+    if (!event.target.matches('[data-mcp-tool-name]')) return;
+    mcpSetEditorToolSelection(Array.from(mcpEditorToolsBody.querySelectorAll('[data-mcp-tool-name]:checked'),input=>input.dataset.mcpToolName),false);
+  });
+  mcpEditorToolsBody?.addEventListener('click',async(event)=>{
+    const button = event.target.closest('[data-mcp-tool-cmd]');
+    const draft = mcpEditorDraft;
+    if (!button || !draft || draft.busy) return;
+    const cmd = button.dataset.mcpToolCmd;
+    if (cmd==='load') { await mcpLoadEditorTools(); return; }
+    if (draft.tools === null) return;
+    if (cmd==='select') mcpSetEditorToolSelection(draft.tools.map(tool=>tool.name));
+    if (cmd==='clear') mcpSetEditorToolSelection([]);
+    if (cmd==='reset') { draft.allowed_tools = null; mcpRenderEditorTools(); }
   });
   mcpEditorSave?.addEventListener('click',async()=>{
+    const draft = mcpEditorDraft;
+    if (!draft || draft.busy) return;
+    draft.busy = true;
     if (mcpEditorSave) mcpEditorSave.disabled=true;
+    if (mcpEditorTest) mcpEditorTest.disabled=true;
+    mcpRenderEditorTools();
     try {
       const server=collectMcpEditorServer();
       const servers=mcpCurrentServers();
       const index=Number(mcpEditIndex?.value || -1);
       const duplicate=servers.findIndex((item,i)=>mcpServerKey(item)===server.id && i!==index);
       if (duplicate>=0) throw new Error(`Another MCP server already uses the ID “${server.id}”.`);
-      if (index>=0 && index<servers.length) servers[index]=server;
-      else servers.push(server);
+      if (index>=0 && index<servers.length) {
+        servers[index]=server;
+      } else servers.push(server);
       await persistMcpServers(servers, `${server.name} saved.`);
-      closeMcpEditor();
+      if (mcpEditorDraft === draft) closeMcpEditor();
     } catch(ex) {
-      mcpSetEditorResult('err',[String(ex?.message || ex)]);
+      if (mcpEditorDraft === draft) mcpSetEditorResult('err',[String(ex?.message || ex)]);
     } finally {
-      if (mcpEditorSave) mcpEditorSave.disabled=false;
+      if (mcpEditorDraft === draft) {
+        draft.busy = false;
+        if (mcpEditorSave) mcpEditorSave.disabled=false;
+        if (mcpEditorTest) mcpEditorTest.disabled=false;
+        mcpRenderEditorTools();
+      }
     }
   });
 
@@ -9693,7 +10271,7 @@ document.addEventListener('paste', (e)=>{
   }, {passive:true});
   function scrollBottom(force=false){
     if (!chatArea) return;
-    if (force || state.autoscroll) chatArea.scrollTop = chatArea.scrollHeight;
+    if (force || (state.ui.autoScroll && state.autoscroll)) chatArea.scrollTop = chatArea.scrollHeight;
   }
 
   // Autoscroll inside the reasoning box (when expanded). If the user scrolls up,
@@ -9711,7 +10289,7 @@ document.addEventListener('paste', (e)=>{
   function maybeScrollThinking(el){
     if (!el) return;
     attachThinkingAutoscroll(el);
-    if (!el.classList.contains('expanded')) return;
+    if (!state.ui.autoScroll || !el.classList.contains('expanded')) return;
     if (el.dataset.stickBottom !== '0') el.scrollTop = el.scrollHeight;
   }
 
@@ -9989,7 +10567,7 @@ document.addEventListener('paste', (e)=>{
   }
 
   function scrollAgentLivePreviewToTail(root){
-    if (!root) return;
+    if (!root || !state.ui.autoScroll) return;
     for (const body of root.querySelectorAll('.agent-activity-live-body')) {
       body.scrollTop = body.scrollHeight;
     }
@@ -10014,10 +10592,10 @@ document.addEventListener('paste', (e)=>{
     const list = section?.querySelector('.agent-activity-list');
     if (!list) return;
     if (!snapshot) {
-      if (defaultToBottom) list.scrollTop = list.scrollHeight;
+      if (state.ui.autoScroll && defaultToBottom) list.scrollTop = list.scrollHeight;
       return;
     }
-    list.scrollTop = snapshot.stickBottom ? list.scrollHeight : snapshot.top;
+    list.scrollTop = state.ui.autoScroll && snapshot.stickBottom ? list.scrollHeight : snapshot.top;
   }
 
   function patchAgentActivityRunningDom(row, rawEvent){
@@ -10164,9 +10742,9 @@ document.addEventListener('paste', (e)=>{
     syncSend();
   });
   textarea?.addEventListener('keydown', (e)=>{
-    if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); send(); }
+    if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); send().catch(err=>appendChatNotice('Could not send message: ' + generationErrorText(err))); }
   });
-  sendBtn?.addEventListener('click', ()=>send());
+  sendBtn?.addEventListener('click', ()=>send().catch(err=>appendChatNotice('Could not send message: ' + generationErrorText(err))));
   stopBtn?.addEventListener('click', ()=>stopCurrentStream());
 
   // ---------- Sidebar rendering ----------
@@ -10600,7 +11178,7 @@ document.addEventListener('paste', (e)=>{
     if (e.key === 'Enter'){
       // open first result
       const r = Array.isArray(state.sidebarSearch.results) ? state.sidebarSearch.results[0] : null;
-      if (r?.id){ openChat(r.id); sidebarSearch.blur(); }
+      if (r?.id){ openChat(r.id).catch(err=>appendChatNotice('Could not open chat: ' + generationErrorText(err))); sidebarSearch.blur(); }
     }
   });
   sidebarSearchClear?.addEventListener('click', (e)=>{ e.preventDefault(); clearSidebarSearch(); sidebarSearch?.focus(); });
@@ -10845,7 +11423,8 @@ document.addEventListener('paste', (e)=>{
     }
 
     clearSidebarSelection();
-    await openChat(item.dataset.chatId);
+    try { await openChat(item.dataset.chatId); }
+    catch (err) { appendChatNotice('Could not open chat: ' + generationErrorText(err)); }
   });
 
   // Escape clears selection (handy when you selected a bunch accidentally)
@@ -12603,7 +13182,7 @@ function scheduleFitMermaid(root){
 window.addEventListener('resize', ()=>scheduleFitMermaid(document));
 // ---------- /Minimal Mermaid renderer ----------
 
-function md(md){
+function md(md, streaming=false, options=null){
   const raw = String(md ?? '');
 
   // ---- Helpers: \boxed{...} -------------------------------------------------
@@ -13067,7 +13646,6 @@ function md(md){
       hardBreakBlock();
       const idx = Number(codeMatch[1]);
       const b = blocks[idx];
-      const codeEsc = esc(b?.code ?? '');
       const cls = b?.lang ? ` class="language-${esc(b.lang)}"` : '';
       const open = b?.open ? ' data-open="1"' : '';
       const langNorm = String(b?.lang || '').trim().toLowerCase();
@@ -13082,7 +13660,7 @@ function md(md){
               `<button class="code-download" title="Download" aria-label="Download">${iconSvg('download')}</button>` +
               `<button class="code-copy" title="Copy">⧉</button>` +
               `<div class="mmd-wrap">${svg}</div>` +
-              `<pre class="mmd-src" hidden><code class="language-mermaid">${codeEsc}</code></pre>` +
+              `<pre class="mmd-src" hidden><code class="language-mermaid">${esc(b?.code ?? '')}</code></pre>` +
             `</div>`
           );
           continue;
@@ -13106,12 +13684,16 @@ function md(md){
         : '';
 
       const downloadBtn = `<button class="code-download" title="Download" aria-label="Download">${iconSvg('download')}</button>`;
+      const info = languageInfo(langNorm);
+      const label = info?.name || b?.lang || 'Code';
+      const codeHtml = highlightCode(rawCodeForPreview, langNorm, {enabled:false});
       out.push(
-        `<div class="codeblock"${open}>` +
+        `<div class="codeblock codeblock-labeled"${open}>` +
+          `<div class="code-language" title="${esc(label)}">${esc(label)}</div>` +
           `${previewBtn}` +
           `${downloadBtn}` +
           `<button class="code-copy" title="Copy">⧉</button>` +
-          `<pre><code${cls}>${codeEsc}</code></pre>` +
+          `<pre><code${cls} data-highlight-lang="${esc(langNorm)}">${codeHtml}</code></pre>` +
         `</div>`
       );
       continue;
@@ -13307,21 +13889,80 @@ function md(md){
     if (metricsReady(metrics)) box.classList.add('ready'); else box.classList.remove('ready');
   }
 
-  function renderMessages(){
+  // Error text is UI metadata, never model output or Markdown.
+  function generationErrorText(error, fallback='Unknown error'){
+    let value = error;
+    if (value && typeof value === 'object') value = value.message ?? value.error ?? fallback;
+    if (value && typeof value === 'object') value = value.message ?? fallback;
+    return String(value || fallback).slice(0, 4000);
+  }
+
+  function markGenerationFailure(message, error=null){
+    if (!message) return;
+    message.incomplete = true;
+    message.stopped = true;
+    if (error !== null) message.generation_error = generationErrorText(error);
+    if (message.metrics) delete message.metrics._active_run;
+    settleAgentActivity(message, 'error');
+    clearAgentArtifactLinks(message);
+  }
+
+  function appendChatNotice(text, retry=false){
+    const notice = document.createElement('div');
+    notice.className = 'chat-error-notice';
+    notice.setAttribute('role', 'alert');
+    notice.textContent = text;
+    if (retry) {
+      const button = document.createElement('button');
+      button.className = 'btn btn-ghost chat-save-retry';
+      button.textContent = 'Retry save';
+      notice.appendChild(button);
+    }
+    chatMsgs.appendChild(notice);
+  }
+
+  function renderMessages(navigateToBottom=false){
+    // Full rerenders (attachments, errors, final response) must not override
+    // the user's reading position when auto-scroll is disabled.
+    const previousTop = chatArea?.scrollTop ?? 0;
     syncChatStreamingClass();
-    chatMsgs.innerHTML='';
-    if(!state.currentChat){ chatMsgs.appendChild(emptyChatMsg); updateTokenBarIdle(); return; }
+    if(!state.currentChat){ if (state.ui.syntaxHighlighting) clearHighlights(chatMsgs); chatMsgs.innerHTML=''; chatMsgs.appendChild(emptyChatMsg); updateTokenBarIdle(); return; }
     const msgs = state.currentChat.messages || [];
     if(!msgs.length){
+      if (state.ui.syntaxHighlighting) clearHighlights(chatMsgs);
+      chatMsgs.innerHTML='';
       const div=document.createElement('div');
       div.className='muted'; div.style.padding='24px 0'; div.style.textAlign='center';
       div.textContent='Write something to get started.';
       chatMsgs.appendChild(div);
+      if (state.currentChat._saveError) appendChatNotice('Chat not saved: ' + state.currentChat._saveError + '. Keep this page open and retry saving.', true);
       updateTokenBarIdle();
       return;
     }
-    msgs.forEach((m,i)=>chatMsgs.appendChild(messageNode(m,i)));
-    scrollBottom(true);
+    // Build before clearing the live transcript. A renderer exception must not
+    // erase messages already on screen. Fall back per message, not per chat.
+    const buildNode = (m,i)=>{
+      try { return messageNode(m,i); }
+      catch (err) {
+        console.error('Message render failed', err);
+        const fallback = document.createElement('div');
+        fallback.className = 'message';
+        fallback.textContent = String(m?.content ?? '');
+        fallback.style.whiteSpace = 'pre-wrap';
+        return fallback;
+      }
+    };
+    const nodes = msgs.map(buildNode);
+    if (state.ui.syntaxHighlighting) {
+      const previous = new Map(Array.from(chatMsgs.querySelectorAll('.message[data-msg-index]'), el=>[el.dataset.msgIndex,el]));
+      for (const node of nodes) reuseHighlightedCodes(previous.get(node.dataset.msgIndex),node);
+    }
+    chatMsgs.innerHTML='';
+    nodes.forEach(node=>chatMsgs.appendChild(node));
+    if (state.ui.syntaxHighlighting) paintHighlights(chatMsgs);
+    if (state.currentChat._saveError) appendChatNotice('Chat not saved: ' + state.currentChat._saveError + '. Keep this page open and retry saving.', true);
+    if (navigateToBottom || state.ui.autoScroll) scrollBottom(true);
+    else if (chatArea) chatArea.scrollTop = previousTop;
     updateTokenBarIdle();
     updateTtsButtons();
     scheduleFitMermaid(chatMsgs);
@@ -13389,7 +14030,7 @@ function md(md){
 
     const content = (showTyping)
       ? '<div class="typing-indicator" aria-label="Assistant is thinking"><span class="typing-dot" aria-hidden="true"></span></div>'
-      : md(m.content||'');
+      : md(m.content||'', false);
     const atts = (m.attachments||[]).map((a,ai)=>{
       const rmBtn = `<button class="icon-btn sm att-remove" data-msg-index="${idx}" data-att-index="${ai}" title="Remove from message" aria-label="Remove">${iconSvg('x')}</button>`;
       const dlBtn = (a.url) ? `<a class="icon-btn sm" href="${esc(a.url)}" target="_blank" rel="noopener noreferrer" title="Download" aria-label="Download">${iconSvg('download')}</a>` : '';
@@ -13511,6 +14152,7 @@ function md(md){
         ${thinking}
         <div class="message-content">${content}${atts}</div>
         ${ragSources}
+        ${!isUser && m.generation_error ? `<div class="chat-error-notice" role="alert"><strong>Response interrupted</strong><div>${esc(m.generation_error)}</div></div>` : ''}
         <div class="message-actions">
           <button class="action-btn" data-action="edit" title="Edit">✏</button>
           <button class="action-btn" data-action="copy" title="Copy">⧉</button>
@@ -13626,7 +14268,7 @@ function md(md){
 
   const codeLang = (codeEl)=>{
     const cls = String(codeEl?.className || '');
-    const m = cls.match(/\blanguage-([a-z0-9_+-]+)\b/i);
+    const m = cls.match(/\blanguage-([a-z0-9_+#-]+)/i);
     return m ? String(m[1]).toLowerCase() : '';
   };
   const extForLang = (lang, txt)=>{
@@ -13640,9 +14282,11 @@ function md(md){
       sh:'sh', bash:'sh', zsh:'sh', shell:'sh',
       sql:'sql', php:'php', go:'go', rust:'rs', java:'java',
       c:'c', cpp:'cpp', 'c++':'cpp', csharp:'cs', cs:'cs',
-      mermaid:'mmd'
+      mermaid:'mmd', powershell:'ps1', kotlin:'kt', swift:'swift', toml:'toml', ini:'ini', lua:'lua', dockerfile:'dockerfile', diff:'diff', batch:'bat', 'c#':'cs'
     };
-    if (map[l]) return map[l];
+    const canonical = languageInfo(l)?.id;
+    if (Object.hasOwn(map,l)) return map[l];
+    if (canonical && Object.hasOwn(map,canonical)) return map[canonical];
     const s = String(txt||'').trim();
     if (/^<svg[\s>]/i.test(s)) return 'svg';
     if (/^<!doctype\s+html/i.test(s) || /^<html[\s>]/i.test(s)) return 'html';
@@ -13860,6 +14504,7 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
     const cancel=document.createElement('button'); cancel.className='btn btn-ghost'; cancel.textContent='Cancel';
     row.append(save,cancel);
 
+    if (state.ui.syntaxHighlighting) clearHighlights(el);
     el.innerHTML='';
     el.append(ta,row);
     ta.focus();
@@ -13897,7 +14542,7 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
     }
     state.currentChat.messages = msgs.slice(0, userIdx+1);
     state.currentChat.messages.push({role:'assistant', content:'', reasoning:'', activity:[], activity_total:0, activity_collapsed:false, created_at: now(), model: state.ui.model, connection_id: state.ui.connectionId, incomplete:true, stopped:false});
-    renderMessages();
+    renderMessages(true);
     await streamAssistantForChat(state.currentChat, { mode:'new', assistantIdx: state.currentChat.messages.length-1 });
   }
 
@@ -13911,7 +14556,10 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
     if (idx !== msgs.length - 1) return; // only resume the latest assistant turn
     if (!(m.stopped === true || m.incomplete === true)) return;
 
-    await streamAssistantForChat(state.currentChat, { mode:'resume', assistantIdx: idx });
+    // A failure before any model output should retry the original request,
+    // not ask the model to continue a nonexistent answer.
+    const mode = m.generation_error && !String(m.content || '').trim() && !m.reasoning && !m.activity?.length && !m.attachments?.length ? 'new' : 'resume';
+    await streamAssistantForChat(state.currentChat, { mode, assistantIdx: idx });
   }
 
   // ---------- Load / save ----------
@@ -13922,21 +14570,25 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
     // Keep the previous chat in memory (important if it is currently streaming).
     if (state.currentChat?.id != null) state.chatCache.set(String(state.currentChat.id), state.currentChat);
 
-    localStorage.setItem('last_chat_id', chatId);
-
     // Prefer in-memory chat (keeps streaming tokens), otherwise fetch.
     let next = state.chatCache.get(chatId);
     if (!next){
       const res = await api('chat_get', {id: chatId});
+      if (!res?.chat || !Array.isArray(res.chat.messages)) throw new Error('Invalid chat response; existing messages were not replaced.');
       next = res.chat;
       state.chatCache.set(chatId, next);
     }
     state.currentChat = next;
+    localStorage.setItem('last_chat_id', chatId);
 
     state.loadingChat = true;
     try {
       state.currentChat.meta = state.currentChat.meta || {};
-      state.currentChat.messages = state.currentChat.messages || [];
+      if (!Array.isArray(state.currentChat.messages)) throw new Error('Invalid chat history');
+      if (!state.streams.has(chatId)) {
+        const last = state.currentChat.messages.at(-1);
+        if (last?.role === 'assistant' && last.incomplete && !last.stopped) markGenerationFailure(last, 'Previous response did not finish.');
+      }
 
       // Backward compatibility: if a stored assistant message contains inline <think>...</think>
       // but no separate reasoning field, extract and persist in-memory.
@@ -14007,12 +14659,13 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
     }
 
     renderSidebar();
-    renderMessages();
+    renderMessages(true);
     syncSend();
   }
 
   async function saveChat(chat = state.currentChat){
     if(!chat) return;
+    if (!Array.isArray(chat.messages)) throw new Error('Refusing to save invalid chat history');
     // Keep an in-memory copy so streaming tokens don't get overwritten by a fresh chat_get.
     if (chat?.id != null) state.chatCache.set(String(chat.id), chat);
     // title from first user if default
@@ -14026,17 +14679,54 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
     }
     const last = [...(chat.messages||[])].reverse().find(m=>m.role==='user' && (m.content||'').trim());
     const preview = last ? last.content.trim().slice(0,90) : '';
-    await api('chat_save', {
+    // Serialize writes per chat: a delayed activity/settings save must not
+    // overwrite the final answer with an older streaming snapshot.
+    const queue = state.chatSaveQueue ??= new Map();
+    const key = String(chat.id);
+    const payload = {
       id: chat.id,
       title: chat.title || 'New chat',
       folder_id: chat.folder_id || null,
       connection_id: chat.connection_id || state.ui.connectionId || null,
       model: chat.model || state.ui.model || null,
       preview,
-      messages: chat.messages || [],
+      messages: chat.messages,
       meta: chat.meta || {}
+    };
+    // Capture the exact state at invocation, including nested messages.
+    const snapshot = JSON.parse(JSON.stringify(payload));
+    const previous = queue.get(key) || Promise.resolve();
+    const pending = previous.catch(()=>{}).then(async()=>{
+      const saved = await api('chat_save', snapshot);
+      if (saved?.ok !== true) throw new Error('Server did not confirm that the chat was saved.');
+      delete chat._saveError;
     });
+    queue.set(key, pending);
+    try { await pending; }
+    finally { if (queue.get(key) === pending) queue.delete(key); }
   }
+
+  async function persistStreamChat(chat){
+    try { await saveChat(chat); return true; }
+    catch (err) {
+      chat._saveError = generationErrorText(err);
+      console.error('Chat save failed', err);
+      return false;
+    }
+  }
+
+  on('click', '.chat-save-retry', async (e, button)=>{
+    const chat = state.currentChat;
+    if (!chat || isCurrentChatStreaming()) return;
+    button.disabled = true;
+    const saved = await persistStreamChat(chat);
+    if (state.currentChat === chat) renderMessages();
+    if (saved) await reloadSidebar().catch(err=>console.error('Sidebar refresh failed', err));
+  });
+
+  window.addEventListener('beforeunload', e=>{
+    if ([...state.chatCache.values()].some(chat=>chat?._saveError)) { e.preventDefault(); e.returnValue = ''; }
+  });
 
   function buildLlmMessages(chat, opts = {}){
     const uptoIdx = (opts.uptoIdx != null) ? opts.uptoIdx : ((chat.messages||[]).length - 1);
@@ -14048,6 +14738,7 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
       const m = msgs[i];
       if (!m || !m.role) continue;
       if (!['user','assistant','system'].includes(m.role)) continue;
+      if (m.role === 'assistant' && m.generation_error && !String(m.content ?? '').trim() && !(m.attachments?.length)) continue;
       const mm = { role: m.role, content: m.content ?? '' };
       if (Array.isArray(m.attachments) && m.attachments.length) {
         if (m.role === 'user') {
@@ -14148,6 +14839,7 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
       const wasIncomplete = !!am.incomplete;
       am.incomplete = true;
       am.stopped = false;
+      delete am.generation_error;
 
       // ---- Regenerate-friendly metrics handling ----
       // We keep a per-message run history so $ can accumulate across regenerates.
@@ -14494,49 +15186,7 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
       } : null
     };
 
-    let res;
-    try{
-      // In router mode the normal chat request is allowed to autoload a cold
-      // model. Arm the persistent status feed first so loading/progress events
-      // cannot race past the UI.
-      await ensureRouterEventStreamReady(connectionId);
-      res = await fetch('api.php?action=chat_stream', {
-        method:'POST',
-        headers:{'Content-Type':'application/json'},
-        body: JSON.stringify(payload),
-        signal: controller.signal
-      });
-    } catch(err){
-      // Abort or network failure.
-      if (controller.signal.aborted) {
-        if (am) { am.stopped = true; am.incomplete = true; settleAgentActivity(am, 'error'); clearAgentArtifactLinks(am); }
-      } else {
-        if (am) { am.content = 'Error: ' + (err?.message||String(err)); am.incomplete = false; am.stopped = false; settleAgentActivity(am, 'error'); clearAgentArtifactLinks(am); }
-      }
-      state.streams.delete(chatId);
-      syncChatStreamingClass();
-      renderRuntimeActivity();
-      renderSidebar();
-      if (state.currentChat?.id === chat.id) { renderMessages(); syncSend(); updateTokenBarIdle(); }
-      await saveChat(chat);
-      await reloadSidebar();
-      return;
-    }
-
-    if(!res.ok){
-      const t = await res.text();
-      if (am) { am.content = 'Error: ' + t; am.incomplete = false; am.stopped = false; settleAgentActivity(am, 'error'); }
-      state.streams.delete(chatId);
-      syncChatStreamingClass();
-      renderRuntimeActivity();
-      renderSidebar();
-      if (state.currentChat?.id === chat.id) { renderMessages(); syncSend(); updateTokenBarIdle(); }
-      await saveChat(chat);
-      await reloadSidebar();
-      return;
-    }
-
-    const reader = res.body.getReader();
+    let reader = null;
     const dec = new TextDecoder('utf-8');
     let buf = '';
 
@@ -14599,10 +15249,60 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
       });
     };
 
+    // Normal Markdown keeps its original immediate render path. Only streams
+    // containing a possible fenced code block opt into the batched painter.
+    let contentHasFence = String(am?.content || '').includes('```');
+    let contentPaintTimer = null, contentPaintPending = false, contentPaintLast = -Infinity;
+    const paintContentDom = ()=>{
+      if (state.currentChat?.id !== chat.id) return;
+      const m = chat.messages[assistantIdx];
+      const msgEl = chatMsgs.querySelector(`.message[data-msg-index="${assistantIdx}"]`);
+      if (!m || !msgEl) return;
+      const contentEl = msgEl.querySelector('.message-content');
+      if (contentEl) {
+        if (state.ui.syntaxHighlighting && contentHasFence) {
+          try { renderHighlightedStream(contentEl, md(m.content||'', true, {plainCode:true})); }
+          catch (err) {
+            // Highlighting is optional: never interrupt generation if the
+            // decoration layer fails. Keep the complete plain Markdown.
+            forgetHighlightedStream(contentEl);
+            contentEl.innerHTML = md(m.content||'', true, {plainCode:true});
+            console.error('Streaming highlight failed', err);
+          }
+        } else {
+          contentEl.innerHTML = md(m.content||'', true);
+        }
+        scheduleFitMermaid(msgEl);
+      }
+      scrollBottom();
+      updateStats();
+    };
+    const flushContentDom = ()=>{
+      if (contentPaintTimer !== null) clearTimeout(contentPaintTimer);
+      contentPaintTimer = null;
+      if (!contentPaintPending) return;
+      contentPaintPending = false;
+      contentPaintLast = performance.now();
+      paintContentDom();
+    };
+    const scheduleContentDom = (size)=>{
+      contentPaintPending = true;
+      if (contentPaintTimer !== null) return;
+      const interval = size < 30000 ? 80 : size < 60000 ? 120 : 180;
+      const wait = interval - (performance.now() - contentPaintLast);
+      if (wait <= 0) flushContentDom();
+      else contentPaintTimer = setTimeout(()=>{
+        try { flushContentDom(); } catch (err) { console.error('Content render failed', err); }
+      }, wait);
+    };
+
     const applyDelta = (type, delta)=>{
       const m = chat.messages[assistantIdx];
       if(!m) return;
-      if(type==='content') m.content = (m.content||'') + delta;
+      if(type==='content') {
+        if (!contentHasFence && ((m.content||'').slice(-2)+delta).includes('```')) contentHasFence = true;
+        m.content = (m.content||'') + delta;
+      }
       if(type==='reasoning') m.reasoning = (m.reasoning||'') + delta;
 
       // Only patch the DOM when this chat is the one currently displayed.
@@ -14613,16 +15313,11 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
         scheduleReasoningDom();
         return;
       }
-
-      const msgEl = chatMsgs.querySelector(`.message[data-msg-index="${assistantIdx}"]`);
-      if(!msgEl) return;
       if(type==='content'){
-        const contentEl = msgEl.querySelector('.message-content');
-        if(contentEl) contentEl.innerHTML = md(m.content||'');
-          scheduleFitMermaid(msgEl);
+        if (state.ui.syntaxHighlighting && contentHasFence) scheduleContentDom(m.content.length);
+        else if (contentPaintPending) flushContentDom();
+        else paintContentDom();
       }
-      scrollBottom();
-      updateStats();
     };
 
     // Small UI signal from backend (e.g. web_read start/done)
@@ -14653,6 +15348,23 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
 
     let ended = false;
     try{
+      // Persist the user's request and previous transcript before starting an
+      // upstream run. A failed save must not silently launch an agent anyway.
+      if (!await persistStreamChat(chat)) throw new Error('Could not save chat before generation: ' + chat._saveError);
+      if (controller.signal.aborted) throw new Error('Aborted');
+      await ensureRouterEventStreamReady(connectionId);
+      const res = await fetch('api.php?action=chat_stream', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify(payload), signal: controller.signal
+      });
+      if (!res.ok || !(res.headers.get('content-type') || '').toLowerCase().includes('text/event-stream')) {
+        const raw = await res.text();
+        let error = raw;
+        try { const json = JSON.parse(raw); error = json.error ?? json.message ?? raw; } catch (_) {}
+        throw new Error(generationErrorText(error, `HTTP ${res.status} ${res.statusText}`));
+      }
+      if (!res.body) throw new Error('Response stream is missing.');
+      reader = res.body.getReader();
       while(true){
         const {done, value} = await reader.read();
         if(done) break;
@@ -14840,6 +15552,7 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
             if(obj.type==='done'){
               clearPromptProgressForChat(chatId);
               flushReasoningDom();
+              flushContentDom();
               const m = chat.messages[assistantIdx];
               const finalAgentUsage = agentUsageSummary();
 
@@ -14954,7 +15667,8 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
             if(obj.type==='error'){
               clearPromptProgressForChat(chatId);
               flushReasoningDom();
-              if (am) { am.content = 'Error: ' + (obj.error||'unknown'); am.incomplete = false; am.stopped = false; settleAgentActivity(am, 'error'); clearAgentArtifactLinks(am); }
+              flushContentDom();
+              markGenerationFailure(am, obj.error || 'Unknown upstream error');
               updateStats(true);
               clearStreamStatus();
               ended = true;
@@ -14973,31 +15687,27 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
       // A clean ReadableStream EOF is not the same as the protocol's terminal
       // `done` event. Treat a missing terminal frame as an interrupted response so
       // the UI cannot remain animated forever and Resume stays available.
-      if (!ended && am) {
-        am.stopped = true;
-        am.incomplete = true;
-        settleAgentActivity(am, 'error');
-        clearAgentArtifactLinks(am);
-      }
+      if (!ended) markGenerationFailure(am, controller.signal.aborted ? null : 'Connection closed before the response completed.');
     } catch(err){
-      if (controller.signal.aborted) {
-        if (am) { am.stopped = true; am.incomplete = true; settleAgentActivity(am, 'error'); clearAgentArtifactLinks(am); }
-      } else {
-        if (am) { am.content = 'Error: ' + (err?.message||String(err)); am.incomplete = false; am.stopped = false; settleAgentActivity(am, 'error'); clearAgentArtifactLinks(am); }
-      }
+      markGenerationFailure(am, controller.signal.aborted ? null : err);
     } finally {
-      flushReasoningDom();
-      // Defensive final reconciliation for any backend/tool path that omitted its
-      // terminal activity update.
+      // Release a terminal or interrupted stream without blocking the save.
+      if (reader) { try { reader.cancel().catch(()=>{}); } catch (_) {} }
+      try { flushReasoningDom(); } catch (err) { console.error('Reasoning render failed', err); }
+      try { flushContentDom(); } catch (err) { console.error('Content render failed', err); }
       if (am) settleAgentActivity(am, (am.stopped || am.incomplete) ? 'error' : 'done');
-      state.streams.delete(chatId);
-      syncChatStreamingClass();
-      renderRuntimeActivity();
-      clearStreamStatus();
-      renderSidebar();
-      if (state.currentChat?.id === chat.id) { syncSend(); renderMessages(); updateTokenBarIdle(); }
-      await saveChat(chat);
-      await reloadSidebar();
+      // Keep the stream lock until persistence finishes, so a new send cannot
+      // race with this final snapshot.
+      try { await persistStreamChat(chat); }
+      finally {
+        state.streams.delete(chatId);
+        syncChatStreamingClass();
+        renderRuntimeActivity();
+        clearStreamStatus();
+        renderSidebar();
+        if (state.currentChat?.id === chat.id) { syncSend(); renderMessages(); updateTokenBarIdle(); }
+      }
+      await reloadSidebar().catch(err=>console.error('Sidebar refresh failed', err));
     }
   }
 
@@ -15099,7 +15809,7 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
 
     textarea.value=''; textarea.style.height='auto';
     state.attachments=[]; renderAttachments(); renderWebTools(); syncSend();
-    renderMessages();
+    renderMessages(true);
 
     await streamAssistantForChat(state.currentChat, { mode:'new', assistantIdx: state.currentChat.messages.length-1 });
   }
@@ -15456,7 +16166,15 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
       if(systemPromptEl) systemPromptEl.value = state.ui.systemPrompt || '';
       renderTemplatesMenu();
       
-// General (global) settings
+// General settings (personal and global)
+state.ui.autoScroll = b.auto_scroll == null ? true : Number(b.auto_scroll) !== 0;
+if (settingAutoScroll) settingAutoScroll.checked = state.ui.autoScroll;
+state.ui.syntaxHighlighting = b.syntax_highlighting == null ? true : Number(b.syntax_highlighting) !== 0;
+if (settingSyntaxHighlighting) settingSyntaxHighlighting.checked = state.ui.syntaxHighlighting;
+refreshSyntaxHighlighting();
+state.ui.highlightUserMessages = b.highlight_user_messages == null ? false : Number(b.highlight_user_messages) !== 0;
+if (settingHighlightUserMessages) settingHighlightUserMessages.checked = state.ui.highlightUserMessages;
+refreshUserMessageHighlight();
 state.ui.toolSimpleMaxIters = normalizeToolRoundLimit(b.tool_simple_max_iters ?? state.ui.toolSimpleMaxIters ?? 20, 20);
 state.ui.toolAgenticMaxIters = normalizeToolRoundLimit(b.tool_agentic_max_iters ?? state.ui.toolAgenticMaxIters ?? 200, 200);
 state.ui.agentActivityMode = normalizeAgentActivityMode(b.agent_activity_mode ?? state.ui.agentActivityMode ?? 'tail');
@@ -15716,7 +16434,7 @@ renderImageSettingsUI();
       const id = last && state.chats.find(c=>c.id===last) ? last : (state.chats[0]?.id || null);
       if(id) await openChat(id);
     }catch(err){
-      chatMsgs.innerHTML = `<div class="muted" style="padding:24px 0; text-align:center;">Backend unreachable: ${esc(err.message)}</div>`;
+      appendChatNotice('Backend unreachable: ' + generationErrorText(err));
     }
   }
 

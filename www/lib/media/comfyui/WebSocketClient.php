@@ -69,7 +69,7 @@ final class WebSocketClient
             'Connection: Upgrade',
             'Sec-WebSocket-Key: ' . $key,
             'Sec-WebSocket-Version: 13',
-            'User-Agent: PrivateWebChat-ComfyUI/1.0',
+            'User-Agent: LocalLightChat-ComfyUI/1.0',
         ];
         if (isset($parts['user'])) {
             $user = rawurldecode((string)$parts['user']);

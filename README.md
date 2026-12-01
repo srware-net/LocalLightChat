@@ -47,6 +47,8 @@ The repository contains packaging for:
 ### Models and multimodal
 
 - Local and cloud models through OpenAI-compatible APIs
+- **Sign in with ChatGPT** (use your ChatGPT Plus/Pro subscription instead of API billing)
+- **Claude Code CLI** (use your Claude Pro/Max subscription instead of API billing)
 - Built-in web search and fetch tools
 - Image generation and editing via multiple backends
 - Voice transcription and text-to-speech

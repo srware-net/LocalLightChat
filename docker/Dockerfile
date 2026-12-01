@@ -19,6 +19,23 @@ RUN set -eux; \
     rm -f /etc/nginx/sites-enabled/default; \
     rm -rf /var/lib/apt/lists/*
 
+# Install the official native Claude Code CLI system-wide for both amd64 and arm64.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends gpg; \
+    install -d -m 0755 /etc/apt/keyrings; \
+    curl -fsSL https://downloads.claude.ai/keys/claude-code.asc \
+      -o /etc/apt/keyrings/claude-code.asc; \
+    chmod 0644 /etc/apt/keyrings/claude-code.asc; \
+    test "$(gpg --batch --show-keys --with-colons /etc/apt/keyrings/claude-code.asc \
+      | awk -F: '$1=="pub"{p=1; next} p && $1=="fpr"{print $10; p=0}')" \
+      = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"; \
+    echo "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/latest latest main" \
+      > /etc/apt/sources.list.d/claude-code.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends claude-code; \
+    rm -rf /var/lib/apt/lists/*
+
 WORKDIR /var/www/html
 
 COPY public/ /var/www/html/
@@ -64,11 +81,14 @@ RUN set -eux; \
       /var/lib/locallightchat/data/rag \
       /var/lib/locallightchat/data/mcp \
       /var/lib/locallightchat/data/artifacts \
+      /var/lib/locallightchat/data/claude \
       /var/lib/locallightchat/uploads \
       /var/lib/locallightchat/workspaces \
       /var/lib/locallightchat/tmp; \
     chmod 0755 /entrypoint.sh; \
-    chown -R www-data:www-data /var/lib/locallightchat
+    chown -R www-data:www-data /var/lib/locallightchat; \
+    chmod 0700 /var/lib/locallightchat/data/claude; \
+    HOME=/var/lib/locallightchat/data/claude gosu www-data:www-data claude --version
 
 EXPOSE 80 443
 
