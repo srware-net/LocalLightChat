@@ -50,6 +50,34 @@ function llc_apply_reasoning_effort_param(array $params, array $conn): array {
 }
 
 /**
+ * Service-tier overrides are supported by OpenRouter and the official OpenAI
+ * Chat Completions API. The latter does not document ultrafast (Responses only).
+ * Ignore unsupported connections/values; normalize aliases before forwarding.
+ */
+function llc_apply_service_tier_param(array $params, array $conn): array {
+  if (!array_key_exists('service_tier', $params)) return $params;
+  $raw = $params['service_tier'];
+  unset($params['service_tier']);
+  if (!is_string($raw)) return $params;
+  if (($conn['connection_type'] ?? 'openai_compatible') !== 'openai_compatible') return $params;
+
+  $host = strtolower((string)parse_url(trim((string)($conn['base_url'] ?? '')), PHP_URL_HOST));
+  if (llc_connection_is_openrouter($conn)) {
+    $allowed = ['default','flex','priority','ultrafast'];
+  } elseif ($host === 'api.openai.com') {
+    $allowed = ['auto','default','flex','scale','priority'];
+  } else {
+    return $params;
+  }
+  $tier = strtolower(trim($raw));
+  if ($tier === 'fast') $tier = 'priority';
+  if (in_array($tier, $allowed, true)) {
+    $params['service_tier'] = $tier;
+  }
+  return $params;
+}
+
+/**
  * Stream an OpenAI-compatible chat/completions SSE response to the client as our own SSE events.
  * Expects caller already set Content-Type: text/event-stream etc.
  */
@@ -397,6 +425,7 @@ function llc_collect_models(PDO $db, array $u): array {
   // Internal call: we must keep global connection secrets available so the server
   // can query remote /models even for inherited users.
   $cons0 = llc_connections_for_user($db, $u, true, true);
+  llc_cgpt_debug_inventory($db,$u,$cons0,'models');
   // Dedup connections defensively (superadmins can otherwise see the same row twice).
   $cons = [];
   $seenC = [];
@@ -409,9 +438,15 @@ function llc_collect_models(PDO $db, array $u): array {
   $models = [];
   $errors = [];
 
+  $chatgptStatus=[];
+  $cached=json_decode((string)llc_get_setting($db,$uid,'models_cache_json'),true);
+  $cached=is_array($cached)?$cached:[];
   $reqs = [];
   foreach ($cons as $c) {
-    if ((int)($c['enabled'] ?? 1) !== 1) continue;
+    if ((int)($c['enabled'] ?? 1) !== 1) {
+      if (llc_cgpt_is($c)) llc_cgpt_debug('models_skipped',['connection_id'=>llc_cgpt_debug_id((string)$c['id']),'reason'=>'connection_disabled']);
+      continue;
+    }
     if (function_exists('llc_claude_is') && llc_claude_is($c)) {
       try { $models=array_merge($models,llc_claude_models($c)); }
       catch (Throwable $e) { $errors[]=['connection_id'=>(string)$c['id'],'label'=>(string)$c['label'],'error'=>$e->getMessage()]; }
@@ -419,8 +454,29 @@ function llc_collect_models(PDO $db, array $u): array {
     }
     if (llc_cgpt_is($c)) {
       if (!llc_cgpt_enabled()) continue;
-      try { $models=array_merge($models,llc_cgpt_models($c)); }
-      catch (Throwable $e) { $errors[]=['connection_id'=>(string)$c['id'],'label'=>(string)$c['label'],'error'=>$e->getMessage()]; }
+      $diag=['connection_id'=>llc_cgpt_debug_id((string)$c['id'])];
+      llc_cgpt_debug('models_start',$diag);
+      try {
+        $found=llc_cgpt_models($c);
+        $models=array_merge($models,$found);
+        $chatgptStatus[(string)$c['id']]=count($found)?'ok':'no_models';
+        llc_cgpt_debug('models_result',$diag+['count'=>count($found),'empty'=>count($found)===0]);
+      } catch (Throwable $e) {
+        $cid=(string)$c['id'];
+        $needsLogin=$e instanceof LLCChatGPTReconnectRequired || $e->getMessage()==='ChatGPT credentials missing; please reconnect';
+        $chatgptStatus[$cid]=$needsLogin?'reconnect_required':'unavailable';
+        llc_cgpt_debug('models_failed',$diag+llc_cgpt_debug_failure($e));
+        $errors[]=['connection_id'=>$cid,'label'=>(string)$c['label'],'error'=>$needsLogin?'ChatGPT sign-in required.':'ChatGPT models temporarily unavailable.','code'=>$chatgptStatus[$cid]];
+        // Preserve the last known list only for temporary failures of this enabled, accessible connection.
+        if (!$needsLogin) {
+          $retained=0;
+          foreach ($cached as $m) {
+            if (!is_array($m) || ($m['connection_id']??'')!==$cid) continue;
+            $m['chatgpt_stale']=true; $models[]=$m; ++$retained;
+          }
+          llc_cgpt_debug('model_cache_retained',$diag+['count'=>$retained]);
+        }
+      }
       continue;
     }
     $cid = (string)($c['id'] ?? '');
@@ -607,7 +663,7 @@ function llc_collect_models(PDO $db, array $u): array {
     $seen[$k]=true; $out[]=$m;
   }
 
-  return ['models'=>$out,'errors'=>$errors];
+  return ['models'=>$out,'errors'=>$errors,'chatgpt_status'=>$chatgptStatus];
 }
 
 /**

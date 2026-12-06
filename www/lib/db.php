@@ -359,6 +359,16 @@ function llc_migrate(PDO $db): void {
     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
   )");
 
+  // Persist invalid_grant until a successful sign-in replaces the credentials.
+  $cgptColumns=array_column($db->query("PRAGMA table_info(chatgpt_credentials)")->fetchAll(),'name');
+  if (!in_array('reconnect_required',$cgptColumns,true)) {
+    try { $db->exec('ALTER TABLE chatgpt_credentials ADD COLUMN reconnect_required INTEGER NOT NULL DEFAULT 0'); }
+    catch (PDOException $e) {
+      // Another PHP worker may have migrated the same database concurrently.
+      if (!in_array('reconnect_required',array_column($db->query("PRAGMA table_info(chatgpt_credentials)")->fetchAll(),'name'),true)) throw $e;
+    }
+  }
+
   // Short-lived browser-initiated SIWC OAuth transactions, bound to a LocalLightChat login.
   $db->exec("CREATE TABLE IF NOT EXISTS chatgpt_auth_attempts (
     state_hash TEXT PRIMARY KEY,
@@ -476,6 +486,15 @@ function llc_migrate(PDO $db): void {
   // referenced by it.
   $db->exec("CREATE INDEX IF NOT EXISTS idx_artifacts_user_chat ON artifacts(user_id, chat_id, created_at);");
   $db->exec("CREATE INDEX IF NOT EXISTS idx_artifacts_user_chat_run ON artifacts(user_id, chat_id, run_id);");
+
+  // Durable OpenRouter video jobs; no remote secrets or signed URLs are stored here.
+  $db->exec("CREATE TABLE IF NOT EXISTS openrouter_video_jobs (
+    user_id TEXT NOT NULL, id TEXT NOT NULL, mode TEXT NOT NULL, model TEXT NOT NULL,
+    key_hash TEXT NOT NULL, poll_url TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL,
+    files_json TEXT NOT NULL DEFAULT '[]', output_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(user_id,id),
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+  )");
+  $db->exec("CREATE INDEX IF NOT EXISTS idx_or_video_jobs_user ON openrouter_video_jobs(user_id,created_at)");
 
   // Chat templates (per user). Payload stores system prompt, advanced params and message history.
   $db->exec("
@@ -645,7 +664,11 @@ function llc_migrate(PDO $db): void {
   }
 
   // Ensure shared global settings exist (seed from the oldest superadmin on first run / upgrade).
-  if ($hasAnyUser) llc_ensure_default_global_settings($db);
+  if ($hasAnyUser) {
+    llc_ensure_default_global_settings($db);
+    llc_migrate_legacy_search_default($db);
+    llc_migrate_legacy_video_templates($db);
+  }
 
   // Ensure we always have at least one superadmin in older DBs when the
   // built-in admin still exists. Do not recreate a deleted u_admin.
@@ -671,6 +694,122 @@ function llc_set_global_setting(PDO $db, string $k, string $v): void {
   $st->execute([$k, $v]);
 }
 
+// Shared default/validation for database initialization, bootstrap and tool dispatch.
+function llc_normalize_search_provider($raw): string {
+  $provider = is_string($raw) ? strtolower(trim($raw)) : '';
+  return in_array($provider, ['freeserp','firecrawl','purili','serper','brave','exa','searchngx','custom'], true)
+    ? $provider : 'freeserp';
+}
+
+// One-time upgrade: older versions seeded Serper even when no key was set.
+// Keep configured Serper accounts and all other valid provider choices intact.
+// The marker prevents a later intentional selection of Serper from being reset.
+function llc_migrate_legacy_search_default(PDO $db): void {
+  $marker = '_migration_search_default_freeserp_v1';
+  if (llc_get_global_setting($db, $marker) !== null) return;
+  $db->beginTransaction();
+  try {
+    // Atomically claim this migration before touching existing settings.
+    $claim = $db->prepare('INSERT INTO global_settings(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING');
+    $claim->execute([$marker, '1']);
+    if ($claim->rowCount() > 0) {
+      $db->exec("UPDATE global_settings SET v='freeserp' WHERE k='search_provider'
+        AND lower(trim(v))='serper' AND NOT EXISTS (
+          SELECT 1 FROM global_settings AS secret WHERE secret.k='serper_api_key' AND trim(secret.v)<>''
+        )");
+      $db->exec("UPDATE settings SET v='freeserp' WHERE k='search_provider'
+        AND lower(trim(v))='serper' AND NOT EXISTS (
+          SELECT 1 FROM settings AS secret WHERE secret.user_id=settings.user_id
+            AND secret.k='serper_api_key' AND trim(secret.v)<>''
+        )");
+    }
+    $db->commit();
+  } catch (Throwable $e) {
+    if ($db->inTransaction()) $db->rollBack();
+    throw $e;
+  }
+}
+
+// Only the first video release shipped actual workflows. Remove those exact
+// stock graphs once, while keeping user-imported, renamed or edited profiles.
+// Sort object keys for a stable fingerprint across PHP/JS JSON round trips.
+function llc_legacy_video_canonicalize($value) {
+  if (!is_array($value)) return $value;
+  if (!array_is_list($value)) ksort($value, SORT_STRING);
+  foreach ($value as &$item) $item = llc_legacy_video_canonicalize($item);
+  return $value;
+}
+
+function llc_remove_legacy_video_templates(string $raw): string {
+  $cfg = json_decode($raw, true);
+  if (!is_array($cfg) || !is_array($cfg['profiles'] ?? null)) return $raw;
+  // Fingerprints of the two historical defaults (with the blank prompt),
+  // not templates. No model workflow is distributed or generated by this code.
+  $stock = [
+    'ltx25-upscale' => ['LTX 2.5 · Upscale', 'b77742a81796d7e7bfceaae9fdc7dee2ae6b5a1799fe100b380dc23771c65014'],
+    'ltx25-direct' => ['LTX 2.5 · Direct Fullres', 'cf43e56231c04bd1696b9de59dfcddb81f413e8e51605ad0addce34535ad3af5'],
+  ];
+  $kept = []; $removed = false; $previousActive = null;
+  foreach ($cfg['profiles'] as $profile) {
+    if (!is_array($profile)) return $raw;
+    if (($profile['id'] ?? null) === ($cfg['active'] ?? null)) $previousActive = $profile;
+    $id = $profile['id'] ?? '';
+    if (is_string($id) && isset($stock[$id]) && ($profile['name'] ?? '') === $stock[$id][0] && is_array($profile['workflow'] ?? null)) {
+      $canonical = json_encode(llc_legacy_video_canonicalize($profile['workflow']), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+      if ($canonical !== false && hash('sha256', $canonical) === $stock[$id][1]) {
+        $removed = true;
+        continue;
+      }
+    }
+    $kept[] = $profile;
+  }
+  if (!$removed) return $raw;
+  // Preserve the connection when replacing the final stock profile with an
+  // empty editor, just as Image does. No workflow, bindings or model preset.
+  if (!$kept) {
+    $url = $previousActive['url'] ?? $cfg['url'] ?? '';
+    $timeout = $previousActive['timeout'] ?? $cfg['timeout'] ?? 1800;
+    $kept[] = ['id'=>'default','name'=>'ComfyUI','url'=>$url,'timeout'=>$timeout,
+      'workflow'=>null,'bindings'=>[],'defaults'=>[],'apply_defaults'=>false];
+  }
+  $selected = $kept[0];
+  foreach ($kept as $profile) {
+    if (($profile['id'] ?? null) === ($cfg['active'] ?? null)) { $selected = $profile; break; }
+  }
+  $cfg['profiles'] = $kept;
+  $cfg['active'] = $selected['id'];
+  $cfg['url'] = $selected['url'] ?? $cfg['url'] ?? '';
+  $cfg['timeout'] = $selected['timeout'] ?? $cfg['timeout'] ?? 1800;
+  return json_encode($cfg, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+}
+
+function llc_migrate_legacy_video_templates(PDO $db): void {
+  $marker = '_migration_remove_stock_video_templates_v1';
+  if (llc_get_global_setting($db, $marker) !== null) return;
+  $db->beginTransaction();
+  try {
+    $claim = $db->prepare('INSERT INTO global_settings(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING');
+    $claim->execute([$marker, '1']);
+    if ($claim->rowCount() > 0) {
+      $raw = llc_get_global_setting($db, 'video_comfyui_config');
+      if ($raw !== null) {
+        $clean = llc_remove_legacy_video_templates($raw);
+        if ($clean !== $raw) llc_set_global_setting($db, 'video_comfyui_config', $clean);
+      }
+      $rows = $db->query("SELECT user_id,v FROM settings WHERE k='video_comfyui_config'")->fetchAll();
+      foreach ($rows as $row) {
+        $raw = (string)$row['v'];
+        $clean = llc_remove_legacy_video_templates($raw);
+        if ($clean !== $raw) llc_set_setting($db, (string)$row['user_id'], 'video_comfyui_config', $clean);
+      }
+    }
+    $db->commit();
+  } catch (Throwable $e) {
+    if ($db->inTransaction()) $db->rollBack();
+    throw $e;
+  }
+}
+
 // Global settings default seeding.
 // - We keep *one* shared config for Search/Image (future: Web/Voice).
 // - Seed from the oldest superadmin (backstop to u_admin) so upgrades keep prior behavior.
@@ -686,11 +825,15 @@ function llc_ensure_default_global_settings(PDO $db, string $seedFromUserId = ''
   // These keys are considered "global" when users inherit Search/Image.
   $globalKeys = [
     // Search
-    'search_provider','serper_api_key','brave_api_key','exa_api_key','search_custom_url','search_custom_news_url','search_custom_allow_private','search_custom_api_key',
+    'search_provider','serper_api_key','brave_api_key','exa_api_key','firecrawl_api_key','search_custom_url','search_custom_news_url','search_custom_allow_private','search_custom_api_key',
     'searchngx_url','searchngx_allow_private','searchngx_api_key','search_gl','search_hl','search_num',
     // Image (provider + defaults + ComfyUI)
+    'video_comfyui_config','video_i2v_comfyui_config','video_openrouter_config','video_i2v_openrouter_config',
     'image_provider','image_base_url','image_api_key','image_model','image_size','image_quality','image_background','image_output_format',
     'image_openrouter_base_url','image_openrouter_api_key','image_openrouter_model',
+    'image_edit_provider','image_edit_openrouter_model','image_edit_openai_model',
+    'image_edit_sdcpp_base_url','image_edit_sdcpp_api_key','image_edit_sdcpp_model','image_edit_sdcpp_negative_prompt','image_edit_sdcpp_width','image_edit_sdcpp_height','image_edit_sdcpp_batch','image_edit_sdcpp_seed','image_edit_sdcpp_steps','image_edit_sdcpp_cfg_scale','image_edit_sdcpp_guidance','image_edit_sdcpp_sampling_method','image_edit_sdcpp_scheduler','image_edit_sdcpp_flow_shift','image_edit_sdcpp_extra_args','image_edit_sdcpp_timeout_sec','image_edit_sdcpp_auto_vae_tiling_768',
+    'image_sdcpp_base_url','image_sdcpp_api_key',
     'image_comfyui_url','image_comfyui_workflow_json','image_comfyui_bindings_json','image_comfyui_seed','image_comfyui_steps','image_comfyui_guidance',
     'image_comfyui_width','image_comfyui_height','image_comfyui_batch','image_comfyui_timeout_sec','image_comfyui_apply_defaults',
     'image_comfyui_profiles_json','image_comfyui_profile_id',
@@ -705,6 +848,22 @@ function llc_ensure_default_global_settings(PDO $db, string $seedFromUserId = ''
   ];
 
   $hardDefaults = [
+    'image_sdcpp_base_url' => 'http://127.0.0.1:1234/v1',
+    'image_edit_sdcpp_model' => 'sd-cpp-local',
+    'image_edit_sdcpp_negative_prompt' => '',
+    'image_edit_sdcpp_width' => '512',
+    'image_edit_sdcpp_height' => '512',
+    'image_edit_sdcpp_batch' => '1',
+    'image_edit_sdcpp_seed' => '-1',
+    'image_edit_sdcpp_steps' => '20',
+    'image_edit_sdcpp_cfg_scale' => '7',
+    'image_edit_sdcpp_guidance' => '3.5',
+    'image_edit_sdcpp_sampling_method' => '',
+    'image_edit_sdcpp_scheduler' => '',
+    'image_edit_sdcpp_flow_shift' => '',
+    'image_edit_sdcpp_timeout_sec' => '900',
+    'image_edit_sdcpp_auto_vae_tiling_768' => '1',
+    'search_provider' => 'freeserp',
     'tool_max_iters' => '20',
     'tool_simple_max_iters' => '20',
     'tool_agentic_max_iters' => '200',
@@ -728,6 +887,7 @@ function llc_ensure_default_global_settings(PDO $db, string $seedFromUserId = ''
       }
     }
     if ($v === null) $v = '';
+    if ($k === 'search_provider') $v = llc_normalize_search_provider($v);
     llc_set_global_setting($db, $k, (string)$v);
   }
 }
@@ -816,10 +976,13 @@ function llc_ensure_default_settings(PDO $db, string $userId): void {
   if (llc_get_setting($db, $userId, 'mcp_full_first_pass_max_tokens') === null) llc_set_setting($db, $userId, 'mcp_full_first_pass_max_tokens', '32000');
 
   // Search provider config
-  if (llc_get_setting($db, $userId, 'search_provider') === null) llc_set_setting($db, $userId, 'search_provider', 'serper');
+  $storedSearchProvider = llc_get_setting($db, $userId, 'search_provider');
+  $normalizedSearchProvider = llc_normalize_search_provider($storedSearchProvider);
+  if ($storedSearchProvider !== $normalizedSearchProvider) llc_set_setting($db, $userId, 'search_provider', $normalizedSearchProvider);
   if (llc_get_setting($db, $userId, 'serper_api_key') === null) llc_set_setting($db, $userId, 'serper_api_key', '');
   if (llc_get_setting($db, $userId, 'brave_api_key') === null) llc_set_setting($db, $userId, 'brave_api_key', '');
   if (llc_get_setting($db, $userId, 'exa_api_key') === null) llc_set_setting($db, $userId, 'exa_api_key', '');
+  if (llc_get_setting($db, $userId, 'firecrawl_api_key') === null) llc_set_setting($db, $userId, 'firecrawl_api_key', '');
   if (llc_get_setting($db, $userId, 'search_custom_url') === null) llc_set_setting($db, $userId, 'search_custom_url', '');
   if (llc_get_setting($db, $userId, 'search_custom_news_url') === null) llc_set_setting($db, $userId, 'search_custom_news_url', '');
   if (llc_get_setting($db, $userId, 'search_custom_allow_private') === null) llc_set_setting($db, $userId, 'search_custom_allow_private', '0');
@@ -838,8 +1001,9 @@ function llc_ensure_default_settings(PDO $db, string $userId): void {
   if (llc_get_setting($db, $userId, 'image_provider') === null) llc_set_setting($db, $userId, 'image_provider', 'openai');
   if (llc_get_setting($db, $userId, 'image_base_url') === null) llc_set_setting($db, $userId, 'image_base_url', 'https://api.openai.com/v1');
   if (llc_get_setting($db, $userId, 'image_api_key') === null) llc_set_setting($db, $userId, 'image_api_key', '');
-  if (llc_get_setting($db, $userId, 'image_model') === null) llc_set_setting($db, $userId, 'image_model', 'gpt-image-2');
+  if (llc_get_setting($db, $userId, 'image_model') === null) llc_set_setting($db, $userId, 'image_model', 'gpt-image-2.6-sunburst');
   if (llc_get_setting($db, $userId, 'image_auto_enable') === null) llc_set_setting($db, $userId, 'image_auto_enable', '0');
+  if (llc_get_setting($db, $userId, 'video_auto_enable') === null) llc_set_setting($db, $userId, 'video_auto_enable', '0');
   if (llc_get_setting($db, $userId, 'vision_auto_attach_last_image') === null) llc_set_setting($db, $userId, 'vision_auto_attach_last_image', '1');
   if (llc_get_setting($db, $userId, 'image_size') === null) llc_set_setting($db, $userId, 'image_size', 'auto');
   if (llc_get_setting($db, $userId, 'image_quality') === null) llc_set_setting($db, $userId, 'image_quality', 'auto');
@@ -850,6 +1014,10 @@ function llc_ensure_default_settings(PDO $db, string $userId): void {
   if (llc_get_setting($db, $userId, 'image_openrouter_base_url') === null) llc_set_setting($db, $userId, 'image_openrouter_base_url', 'https://openrouter.ai/api/v1');
   if (llc_get_setting($db, $userId, 'image_openrouter_api_key') === null) llc_set_setting($db, $userId, 'image_openrouter_api_key', '');
   if (llc_get_setting($db, $userId, 'image_openrouter_model') === null) llc_set_setting($db, $userId, 'image_openrouter_model', 'google/gemini-3-pro-image-preview');
+
+  if (llc_get_setting($db, $userId, 'image_edit_provider') === null) llc_set_setting($db, $userId, 'image_edit_provider', 'comfyui');
+  if (llc_get_setting($db, $userId, 'image_edit_openai_model') === null) llc_set_setting($db, $userId, 'image_edit_openai_model', 'gpt-image-2.6-sunburst');
+  if (llc_get_setting($db, $userId, 'image_edit_openrouter_model') === null) llc_set_setting($db, $userId, 'image_edit_openrouter_model', 'google/gemini-3-pro-image-preview');
 
   // ComfyUI (optional)
   if (llc_get_setting($db, $userId, 'image_comfyui_url') === null) llc_set_setting($db, $userId, 'image_comfyui_url', '');

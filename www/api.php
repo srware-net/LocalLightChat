@@ -61,6 +61,10 @@ require_once __DIR__ . '/lib/rag.php';
 require_once __DIR__ . '/lib/mcp.php';
 require_once __DIR__ . '/lib/locallightai.php';
 require_once __DIR__ . '/lib/media/bootstrap.php';
+require_once __DIR__ . '/lib/media/SdCppVideo.php';
+require_once __DIR__ . '/lib/media/OpenRouterVideo.php';
+require_once __DIR__ . '/lib/media/OpenRouterImageCatalog.php';
+require_once __DIR__ . '/lib/workspaces.php';
 
 header('X-Content-Type-Options: nosniff');
 
@@ -163,6 +167,8 @@ try {
     case 'models': llc_models(); break;
     case 'image_openai_models': llc_image_openai_models(); break;
     case 'image_openrouter_models': llc_image_openrouter_models(); break;
+    case 'video_openrouter_models': llc_or_video_models_action(); break;
+    case 'video_openrouter_jobs': llc_or_video_jobs_action(); break;
     case 'comfyui_analyze': llc_comfyui_analyze(); break;
 
     case 'rag_ingest': llc_rag_ingest_action(); break;
@@ -196,6 +202,7 @@ try {
     default: llc_json(['error'=>'Unknown action'], 400);
   }
 } catch (Throwable $e) {
+  if (in_array($action,['chatgpt_auth_start','chatgpt_auth_finish','chatgpt_auth_status','chatgpt_auth_callback','chatgpt_import'],true)) llc_cgpt_debug('action_failed',['action'=>$action]+llc_cgpt_debug_failure($e));
   // Exceptions after the chat SSE stream has started must remain SSE frames.
   if ($action === 'chat_stream' && headers_sent()) llc_sse_error($e->getMessage());
   llc_json(['error'=>$e->getMessage()], 500);
@@ -573,6 +580,11 @@ function llc_search_cfg_get(PDO $db, $u, string $k): ?string {
   return function_exists('llc_get_global_setting') ? llc_get_global_setting($db, $k) : null;
 }
 
+// Both bootstrap and tool execution must resolve the same effective provider.
+function llc_effective_search_provider(PDO $db, $u): string {
+  return llc_normalize_search_provider(llc_search_cfg_get($db, $u, 'search_provider'));
+}
+
 // Legacy: kept for compatibility with older code paths.
 function llc_search_settings_owner_id(PDO $db, $u): string {
   if (is_array($u)) return (string)($u['id'] ?? '');
@@ -761,7 +773,7 @@ function llc_connections_for_user(PDO $db, array $u, bool $includeSecretsForEdit
 
   // Own connections
   if (($canOwn || $isSuper) && $uid !== '') {
-    $st = $db->prepare("SELECT id,label,prefix,base_url,enabled,api_key,headers,notes,created_at,updated_at,user_id,connection_type FROM connections WHERE user_id=? ORDER BY created_at ASC");
+    $st = $db->prepare("SELECT c.id,c.label,c.prefix,c.base_url,c.enabled,c.api_key,c.headers,c.notes,c.created_at,c.updated_at,c.user_id,c.connection_type,COALESCE(g.reconnect_required,0) AS reconnect_required FROM connections c LEFT JOIN chatgpt_credentials g ON g.connection_id=c.id AND g.user_id=c.user_id WHERE c.user_id=? ORDER BY c.created_at ASC");
     $st->execute([$uid]);
     $rows = $st->fetchAll();
     foreach ($rows as $r) {
@@ -2692,6 +2704,9 @@ function llc_tool_call_round_classes(array $toolCalls): array {
     'web_read' => true,
     'image_generate' => true,
     'image_edit' => true,
+    'video_generate' => true,
+    'video_from_image' => true,
+    'video_resume' => true,
   ];
 
   foreach ($toolCalls as $toolCall) {
@@ -2713,10 +2728,10 @@ function llc_tools_enabled(array $j): bool {
   // Tools can be enabled independently (web read, web search, image generation).
   // If we forget to include a toggle here, the tool loop never runs and the model
   // can only answer with text.
-  return (!empty($wt['web']) || !empty($wt['search']) || !empty($wt['image']) || !empty($wt['document']) || !empty($wt['code_workspace']) || !empty($wt['custom_tools']) || !empty($wt['mcp_servers']));
+  return (!empty($wt['web']) || !empty($wt['search']) || !empty($wt['image']) || !empty($wt['video']) || !empty($wt['document']) || !empty($wt['code_workspace']) || !empty($wt['custom_tools']) || !empty($wt['mcp_servers']));
 }
 
-function llc_tools_for_request(bool $enableWebRead, bool $enableWebSearch, bool $enableImage, bool $enableImageEdit = false, bool $enableDocument = false, bool $enableWorkspace = false, string $workspaceAccess = 'write', array $imageRefs = []): array {
+function llc_tools_for_request(bool $enableWebRead, bool $enableWebSearch, bool $enableImage, bool $enableImageEdit = false, bool $enableDocument = false, bool $enableWorkspace = false, string $workspaceAccess = 'write', array $imageRefs = [], string $editProvider = 'comfyui'): array {
   $tools = [];
 
   if ($enableWebRead) {
@@ -2777,8 +2792,10 @@ function llc_tools_for_request(bool $enableWebRead, bool $enableWebSearch, bool 
             'prompt_t5xxl' => ['type' => 'string', 'description' => 'Prompt for T5-XXL (ComfyUI FLUX/SD3 only; optional)'],
             'n' => ['type' => 'integer', 'description' => 'How many images to generate (default 1)'],
             'size' => ['type' => 'string', 'description' => 'Image size (e.g., 768x768 or 1024x1024) or "auto"; for stable-diffusion.cpp this is also converted to width/height.'],
-            'quality' => ['type' => 'string', 'description' => 'Image quality (auto/high/medium/low or hd/standard for DALL·E models)'],
+            'quality' => ['type' => 'string', 'description' => 'Image quality (auto/high/medium/low; xhigh/max for supported GPT Image Sunburst/Flare models)'],
             'background' => ['type' => 'string', 'description' => 'Background (auto/transparent/opaque) — GPT image models only'],
+            'complexity' => ['type'=>'string','description'=>'Planning complexity (low/medium/high; GPT Image 2.6 only, optional)'],
+            'output_compression' => ['type'=>'integer','description'=>'JPEG/WebP compression 0–100 (GPT Image only, optional)'],
             'output_format' => ['type' => 'string', 'description' => 'Output format (png/jpeg/webp) — GPT image models only'],
             'seed' => ['type' => 'integer', 'description' => 'Seed (ComfyUI / stable-diffusion.cpp; -1 = random)'],
             'steps' => ['type' => 'integer', 'description' => 'Steps (ComfyUI / stable-diffusion.cpp)'],
@@ -2810,7 +2827,7 @@ function llc_tools_for_request(bool $enableWebRead, bool $enableWebSearch, bool 
       'type' => 'function',
       'function' => [
         'name' => 'image_edit',
-        'description' => 'Edit one or more existing images using the configured Image Edit backend. For now this is ComfyUI only. YOU must explicitly choose the source image(s) using the images array. Every image visible in the conversation has a stable img_m... reference shown both next to the image and in the AVAILABLE IMAGES inventory; pass those exact refs in the intended input order. images[0] maps to input_image, images[1] to input_image_2, etc. Never guess that the newest upload is the intended source when the user refers to an earlier or assistant-generated image. Always extract explicit user directives such as steps, seed, guidance/CFG, width, height, batch count, or megapixels into structured parameters instead of leaving them only in the prompt. The result will be attached as an image to the current assistant message.',
+        'description' => 'Edit one or more existing images using the configured Image Edit backend. YOU must explicitly choose the source image(s) using the images array. Every image visible in the conversation has a stable img_m... reference shown both next to the image and in the AVAILABLE IMAGES inventory; pass those exact refs in the intended input order. images[0] maps to input_image, images[1] to input_image_2, etc. Never guess that the newest upload is the intended source when the user refers to an earlier or assistant-generated image. For ComfyUI, extract explicit user directives such as steps, seed, guidance/CFG, width, height, batch count, or megapixels into structured parameters instead of leaving them only in the prompt. The result will be attached as an image to the current assistant message.',
         'parameters' => [
           'type' => 'object',
           'properties' => [
@@ -2831,6 +2848,44 @@ function llc_tools_for_request(bool $enableWebRead, bool $enableWebSearch, bool 
         ]
       ]
     ];
+    if ($editProvider === 'sdcpp') {
+      $i = count($tools) - 1;
+      $tools[$i]['function']['description'] = 'Edit existing images with stable-diffusion.cpp. Choose exact source image references from the conversation in the intended order. Describe the requested changes and what should remain unchanged. Only pass technical parameters explicitly requested by the user. The edited images are attached to the assistant message.';
+      $tools[$i]['function']['parameters']['properties'] = [
+        'prompt'=>['type'=>'string','description'=>'Describe the desired edit and visual constraints.'],
+        'images'=>['type'=>'array','minItems'=>1,'maxItems'=>4,'items'=>$imageItemsSchema,'description'=>'Exact image references, in the intended input order.'],
+        'size'=>['type'=>'string','description'=>'Optional explicit output dimensions (WIDTHxHEIGHT). Omit to use source/model dimensions.'],
+        'width'=>['type'=>'integer','description'=>'Explicit output width'],
+        'height'=>['type'=>'integer','description'=>'Explicit output height'],
+        'seed'=>['type'=>'integer','description'=>'Seed override; -1 = random'],
+        'steps'=>['type'=>'integer','description'=>'Explicit sampling steps'],
+        'cfg_scale'=>['type'=>'number','description'=>'Text CFG scale'],
+        'guidance'=>['type'=>'number','description'=>'Distilled guidance'],
+        'negative_prompt'=>['type'=>'string','description'=>'Optional negative prompt'],
+        'sampling_method'=>['type'=>'string','description'=>'Explicit sampler'],
+        'scheduler'=>['type'=>'string','description'=>'Explicit scheduler'],
+        'flow_shift'=>['type'=>'number','description'=>'Explicit flow shift'],
+        'strength'=>['type'=>'number','minimum'=>0,'maximum'=>1,'description'=>'Optional denoising strength for img2img models; omit unless requested.'],
+        'batch_size'=>['type'=>'integer','description'=>'Number of edited outputs; default 1'],
+      ];
+    }
+    if (in_array($editProvider, ['openrouter','openai'], true)) {
+      $i = count($tools) - 1;
+      $tools[$i]['function']['description'] = 'Edit existing images with the configured ' . ($editProvider === 'openai' ? 'OpenAI' : 'OpenRouter') . ' image editing model. Select the exact source image references from the conversation, in the intended order. Never guess which image the user means. Describe the requested changes in the prompt, including visual constraints. The result is attached to the assistant message.';
+      $tools[$i]['function']['parameters']['properties'] = [
+        'prompt'=>['type'=>'string','description'=>'Describe the desired edit and what should remain unchanged.'],
+        'images'=>['type'=>'array','minItems'=>1,'maxItems'=>4,'items'=>$imageItemsSchema,'description'=>'Exact image references, in the intended input order.'],
+        'size'=>['type'=>'string','description'=>$editProvider === 'openai' ? 'Optional output dimensions (e.g. 1536x1024); omit unless requested.' : 'Optional explicit output size (e.g. 1024x1024 or 16:9). Omit unless requested.'],
+      ];
+      if ($editProvider === 'openai') $tools[$i]['function']['parameters']['properties'] += [
+        'quality'=>['type'=>'string','description'=>'auto/low/medium/high; xhigh/max on supported models'],
+        'background'=>['type'=>'string','description'=>'auto/opaque/transparent'],
+        'output_format'=>['type'=>'string','description'=>'png/jpeg/webp'],
+        'complexity'=>['type'=>'string','description'=>'Planning complexity (low/medium/high; GPT Image 2.6 only)'],
+        'output_compression'=>['type'=>'integer','description'=>'JPEG/WebP compression 0–100'],
+        'n'=>['type'=>'integer','description'=>'Number of edited outputs (default 1, maximum 4)'],
+      ];
+    }
   }
 
   if ($enableWorkspace) {
@@ -3788,14 +3843,100 @@ function llc_custom_search_endpoints(string $custom, string $customNews = ''): a
   return [$search, $news];
 }
 
+/** Keyless search providers; all results use the existing compact web_search schema. */
+function llc_tool_free_tier_search(string $provider, string $q, string $type, string $gl, string $hl, int $num, int $page, bool $autocorrect, string $key = ''): array {
+  $headers = ['Accept: application/json', 'User-Agent: PrivateWebChat'];
+  $hasMore = false;
+  $offset = 0;
+  $note = '';
+  $results = [];
+  if ($provider === 'freeserp') {
+    // FreeSerp Global exposes at most the first 100 candidates per query.
+    $offset = $page > 100 ? 100 : ($page - 1) * $num;
+    if ($offset < 100) {
+      $size = min($num, 100 - $offset);
+      $params = ['index'=>'web', 'q'=>$q, 'size'=>$size, 'from'=>$offset];
+      // hl is a language filter here, not a country/location bias.
+      $lang = strtolower(trim($hl));
+      if (preg_match('/^[a-z]{2}$/D', $lang)) $params['lang'] = $lang;
+      if ($type === 'news') {
+        $params['fresh'] = 1;
+        $note = 'FreeSerp uses freshness-ranked web results, not a dedicated news index.';
+      }
+      $raw = llc_http_get_json('https://freeserp.ai/api.php?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986), $headers, 25, 12);
+      if (!isset($raw['results']) || !is_array($raw['results'])) throw new RuntimeException('web_search: FreeSerp returned an invalid results response');
+      $results = $raw['results'];
+      $hasMore = $offset + $size < min(100, (int)($raw['total'] ?? 0));
+      if (!empty($raw['engine_fallback'])) $note = trim($note . ' FreeSerp returned its site-profile fallback instead of the full-web index.');
+    }
+  } elseif ($provider === 'purili') {
+    $params = ['q'=>$q];
+    if ($type === 'news') {
+      // Purili's news endpoint is a cached feed, with no server-side pagination.
+      $raw = llc_http_get_json('https://puri.li/api/news?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986), $headers, 25, 12);
+      if (!isset($raw['items']) || !is_array($raw['items'])) throw new RuntimeException('web_search: Purili returned an invalid news response');
+      $offset = $page > count($raw['items']) + 1 ? count($raw['items']) : ($page - 1) * $num;
+      $hasMore = count($raw['items']) > $offset + $num;
+      $results = array_slice($raw['items'], $offset, $num);
+      $note = 'Purili news uses a cached feed (preview API).';
+    } else {
+      $params['page'] = $page;
+      $params['exact'] = $autocorrect ? 0 : 1;
+      $raw = llc_http_get_json('https://puri.li/api/search?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986), $headers, 25, 12);
+      if (!isset($raw['results']) || !is_array($raw['results'])) throw new RuntimeException('web_search: Purili returned an invalid results response');
+      $results = $raw['results'];
+      $hasMore = !empty($raw['hasNext']);
+      // The public search API controls its own page size.
+    }
+  } elseif ($provider === 'firecrawl') {
+    if ($page > 1) throw new RuntimeException('web_search: Firecrawl does not support pagination; use page 1 and increase num if needed');
+    $source = $type === 'news' ? 'news' : 'web';
+    $payload = ['query'=>$q, 'limit'=>$num, 'sources'=>[['type'=>$source]], 'timeout'=>25000];
+    $country = strtoupper(trim($gl));
+    if ($country === 'UK') $country = 'GB';
+    if (preg_match('/^[A-Z]{2}$/D', $country)) $payload['country'] = $country;
+    $headers[] = 'Content-Type: application/json';
+    // Do not send an Authorization header at all for keyless requests.
+    if ($key !== '') $headers[] = 'Authorization: Bearer ' . $key;
+    $raw = llc_http_post_json('https://api.firecrawl.dev/v2/search', $headers, $payload, 35, 12);
+    if (($raw['success'] ?? false) !== true || !isset($raw['data']) || !is_array($raw['data'])) throw new RuntimeException('web_search: Firecrawl search failed');
+    if (!isset($raw['data'][$source]) || !is_array($raw['data'][$source])) throw new RuntimeException('web_search: Firecrawl returned an invalid results response');
+    $results = $raw['data'][$source];
+  } else {
+    throw new RuntimeException('web_search: unknown free-tier provider');
+  }
+
+  $items = [];
+  foreach ($results as $it) {
+    if (!is_array($it)) continue;
+    $url = trim((string)($it['url'] ?? ''));
+    $host = parse_url($url, PHP_URL_HOST);
+    $scheme = strtolower((string)parse_url($url, PHP_URL_SCHEME));
+    if (!$host || !in_array($scheme, ['http', 'https'], true)) continue;
+    $items[] = [
+      'title'=>(string)($it['title'] ?? $url),
+      'link'=>$url,
+      'snippet'=>(string)($it['snippet'] ?? $it['description'] ?? $it['ai_summary'] ?? ''),
+      'date'=>(string)($it['published_at'] ?? $it['publishedAt'] ?? $it['date'] ?? ''),
+      'source'=>($provider === 'purili' && $type === 'news' && is_string($it['source'] ?? null)) ? $it['source'] : (string)($it['domain'] ?? $host),
+      'position'=>$offset + count($items) + 1,
+    ];
+  }
+  $compact = llc_compact_search_response([$type === 'news' ? 'news' : 'organic' => $items], $type, $num);
+  $compact['raw_has_more'] = $hasMore || count($items) > $num;
+  $compact['q'] = $q;
+  $compact['provider'] = $provider;
+  if ($note !== '') $compact['note'] = $note;
+  return $compact;
+}
+
 function llc_tool_web_search(PDO $db, array $u, string $q, string $type = 'search', ?string $gl = null, ?string $hl = null, ?int $num = null, ?int $page = null, ?bool $autocorrect = null): array {
   $q = trim($q);
   if ($q === '') throw new RuntimeException('web_search: empty query');
   $type = strtolower(trim($type));
   if (!in_array($type, ['search','news'], true)) $type = 'search';
 
-  $provider = strtolower(trim((string)(llc_search_cfg_get($db, $u, 'search_provider') ?? 'serper')));
-  if ($provider === '') $provider = 'serper';
+  $provider = llc_effective_search_provider($db, $u);
 
   $gl = ($gl !== null && trim($gl) !== '') ? trim($gl) : (string)(llc_search_cfg_get($db, $u, 'search_gl') ?? 'de');
   $hl = ($hl !== null && trim($hl) !== '') ? trim($hl) : (string)(llc_search_cfg_get($db, $u, 'search_hl') ?? 'de');
@@ -3813,6 +3954,11 @@ function llc_tool_web_search(PDO $db, array $u, string $q, string $type = 'searc
     'page' => $page0,
     'autocorrect' => $autocorrect0,
   ];
+
+  if (in_array($provider, ['freeserp', 'purili', 'firecrawl'], true)) {
+    $key = $provider === 'firecrawl' ? trim((string)(llc_search_cfg_get($db, $u, 'firecrawl_api_key') ?? '')) : '';
+    return llc_tool_free_tier_search($provider, $q, $type, $gl, $hl, $num0, $page0, $autocorrect0, $key);
+  }
 
   if ($provider === 'custom') {
     $custom = trim((string)(llc_search_cfg_get($db, $u, 'search_custom_url') ?? ''));
@@ -4163,7 +4309,8 @@ function llc_tool_web_search(PDO $db, array $u, string $q, string $type = 'searc
 
 
 
-  // default: serper.dev
+  // Serper is opt-in only, never the default/fallback for another provider.
+  if ($provider !== 'serper') throw new RuntimeException('web_search: unsupported search provider');
   $key = trim((string)(llc_search_cfg_get($db, $u, 'serper_api_key') ?? ''));
   if ($key === '') throw new RuntimeException('web_search: serper_api_key missing');
 
@@ -4192,6 +4339,151 @@ function llc_web_search_result_for_model(array $result): array {
   return $result;
 }
 
+
+function llc_video_config(PDO $db, array $u, string $mode='t2v'): array {
+  $raw = llc_image_cfg_get($db, $u, $mode==='i2v'?'video_i2v_comfyui_config':'video_comfyui_config');
+  if ($raw === null || $raw === '') return \LLC\Media\ComfyUI\VideoWorkflow::defaults();
+  $cfg = json_decode($raw, true);
+  if (!is_array($cfg)) return \LLC\Media\ComfyUI\VideoWorkflow::defaults();
+  // Legacy video profiles keep their pasted/saved workflows and inherit the former shared URL.
+  try { return \LLC\Media\ComfyUI\VideoWorkflow::validateConfig($cfg,$mode); }
+  catch (Throwable $e) { return $cfg; }
+}
+
+function llc_video_is_configured(PDO $db, array $u, string $mode='t2v'): bool {
+  $selected=llc_or_video_config($db,$u,$mode);
+  if ($selected['provider']==='sdcpp') return $selected['sdcpp']['base_url']!=='';
+  if ($selected['provider']==='openrouter') return llc_or_video_ready($db,$u,$mode);
+  try { $cfg = \LLC\Media\ComfyUI\VideoWorkflow::validateConfig(llc_video_config($db,$u,$mode),$mode); return \LLC\Media\ComfyUI\VideoWorkflow::ready($cfg,$mode); }
+  catch (Throwable $e) { return false; }
+}
+
+/** Download directly to disk, not a base64 string or an in-memory video buffer. */
+function llc_store_comfy_video(PDO $db, string $uid, string $base, array $video): array {
+  $ext = strtolower(pathinfo($video['filename'], PATHINFO_EXTENSION));
+  if (!in_array($ext,['mp4','webm'],true)) throw new RuntimeException('Unsupported video format');
+  $mime = $ext==='mp4'?'video/mp4':'video/webm';
+  $dir = llc_uploads_dir();
+  if (!is_dir($dir) && !@mkdir($dir,0755,true) && !is_dir($dir)) throw new RuntimeException('Cannot create uploads directory');
+  $id = 'f_' . bin2hex(random_bytes(8));
+  $stored = $id . '.' . $ext;
+  $path = $dir . '/' . $stored;
+  // Use a non-media temporary filename until a complete, validated video exists.
+  $tmp = $path . '.part';
+  $fp = fopen($tmp,'xb');
+  if (!$fp) throw new RuntimeException('Cannot create temporary video file');
+  $size = 0; $limit = 512*1024*1024; $ch = null;
+  try {
+    $ch = curl_init($base . '/view?' . http_build_query($video));
+    curl_setopt_array($ch,[CURLOPT_TIMEOUT=>300,CURLOPT_CONNECTTIMEOUT=>10,CURLOPT_FOLLOWLOCATION=>false,
+      CURLOPT_WRITEFUNCTION=>static function($ch,string $chunk) use ($fp,&$size,$limit): int {
+        $len = strlen($chunk); if ($size+$len>$limit) return 0;
+        $written = fwrite($fp,$chunk); if ($written===false) return 0;
+        $size += $written; return $written;
+      }]);
+    $ok = curl_exec($ch); $code = (int)curl_getinfo($ch,CURLINFO_RESPONSE_CODE); $error = curl_error($ch);
+    if ($ok===false || $code!==200 || $size<16) throw new RuntimeException('ComfyUI video download failed (HTTP '.$code.'): '.($error ?: 'invalid or empty response').'. Maximum video size: 512 MB.');
+    fclose($fp); $fp=null;
+    $head = file_get_contents($tmp,false,null,0,16);
+    if (!is_string($head) || ($ext==='mp4' && substr($head,4,4)!=='ftyp') || ($ext==='webm' && substr($head,0,4)!=="\x1a\x45\xdf\xa3")) throw new RuntimeException('ComfyUI returned invalid video data');
+    if (!rename($tmp,$path)) throw new RuntimeException('Cannot save downloaded video');
+    $name = 'comfyui-video-' . gmdate('Ymd-His') . '-' . substr($id,-6) . '.' . $ext;
+    $stmt=$db->prepare('INSERT INTO files (id,user_id,original_name,stored_name,mime,size,created_at) VALUES (?,?,?,?,?,?,?)');
+    $stmt->execute([$id,$uid,$name,$stored,$mime,$size,gmdate('c')]);
+    return ['file_id'=>$id,'name'=>$name,'mime'=>$mime,'size'=>$size,'url'=>llc_base_url().'/uploads/'.rawurlencode($stored)];
+  } catch (Throwable $e) { @unlink($path); throw $e; }
+  finally { if (is_resource($fp)) fclose($fp); if ($ch!==null) curl_close($ch); @unlink($tmp); }
+}
+
+/** Upload only inline images or stored images owned by the current user. */
+function llc_upload_video_source_image(PDO $db,string $uid,string $base,array $attachment): string {
+  $tmp=null;
+  try {
+    if (!empty($attachment['data_url']) && is_string($attachment['data_url'])) {
+      $data=$attachment['data_url'];
+      if (!preg_match('~^data:image/(?:png|jpeg|jpg|webp|gif);base64,~i',$data)) throw new RuntimeException('Video source must be a PNG, JPEG, WebP or GIF image.');
+      if (strlen($data)>4*(int)ceil(llc_upload_hard_limit_bytes($db)/3)+128) throw new RuntimeException('Video source image exceeds upload limit.');
+      [$tmp]=llc_data_url_to_temp_file($data,'llc_video_source_');
+      $path=$tmp;
+    } else {
+      $id=trim((string)($attachment['file_id']??''));
+      if ($id!=='') $row=llc_file_owned_row($db,$uid,$id);
+      else {
+        // Legacy stored-only chat attachments may have a URL but no file_id.
+        $urlPath=parse_url((string)($attachment['url']??''),PHP_URL_PATH);
+        if (!is_string($urlPath)||!str_contains($urlPath,'/uploads/')) throw new RuntimeException('Video source is not an accessible chat upload.');
+        $stored=rawurldecode(basename($urlPath));
+        $st=$db->prepare('SELECT * FROM files WHERE user_id=? AND stored_name=? LIMIT 1');
+        $st->execute([$uid,$stored]);$row=$st->fetch(PDO::FETCH_ASSOC);$st->closeCursor();
+      }
+      if (!is_array($row)) throw new RuntimeException('Video source file is missing or not owned by this user.');
+      $path=llc_file_path_from_row($row);
+    }
+    $size=@filesize($path);
+    if (!is_int($size)||$size<=0||$size>llc_upload_hard_limit_bytes($db)) throw new RuntimeException('Video source image is empty or exceeds upload limit.');
+    $info=@getimagesize($path);$mime=is_array($info)?($info['mime']??''):'';
+    $ext=match($mime){'image/png'=>'png','image/jpeg'=>'jpg','image/webp'=>'webp','image/gif'=>'gif',default=>throw new RuntimeException('Video source is not a supported raster image.')};
+    // Use the detected type, never a user-supplied filename or MIME extension.
+    return \LLC\Media\ComfyUI\Client::uploadImageFile($base,$path,$mime,'video-source-'.bin2hex(random_bytes(8)).'.'.$ext,120);
+  } finally { if ($tmp!==null) @unlink($tmp); }
+}
+
+function llc_tool_video_generate(PDO $db, string $uid, array $u, array $args, callable $sendStatus, string $mode='t2v', array $contextMessages=[]): array {
+  $selected=llc_or_video_config($db,$u,$mode);
+  if ($selected['provider']==='sdcpp') return llc_sdcpp_video_run($db,$uid,$selected['sdcpp'],$args,$sendStatus,$mode,$contextMessages);
+  if ($selected['provider']==='openrouter') return llc_or_video_run($db,$uid,$u,$args,$sendStatus,$mode,$contextMessages);
+  @set_time_limit(0);
+  @ini_set('max_execution_time','0');
+  $cancelToken = '';
+  try {
+    $cfg = \LLC\Media\ComfyUI\VideoWorkflow::validateConfig(llc_video_config($db,$u,$mode),$mode);
+    if ($cfg['url']==='') throw new RuntimeException('Configure the ComfyUI server URL in Settings → Video.');
+    $base=$cfg['url']; $profile=null;
+    foreach ($cfg['profiles'] as $p) if ($p['id']===$cfg['active']) { $profile=$p; break; }
+    if (!$profile) throw new RuntimeException('Select a video workflow profile.');
+    // Never accept model-supplied server filenames. Resolve only chat image refs.
+    unset($args['input_image'],$args['input_image_2']);
+    if ($mode==='i2v') {
+      $plan=$profile['plan']; $count=(int)($plan['image_count']??0);
+      if (empty($plan['image_ready']) || $count<1 || $count>2) throw new RuntimeException('Configure source image bindings in Settings → Video → Image to Video.');
+      $refs=$args['images']??null;
+      if (!is_array($refs)||!array_is_list($refs)||count($refs)!==$count) throw new RuntimeException('video_from_image requires exactly '.$count.' chat image reference(s), in first/last frame order.');
+      foreach ($refs as $ref) if (!is_string($ref)||!preg_match('/^img_m[1-9][0-9]*_[1-9][0-9]*$/D',$ref)) throw new RuntimeException('Invalid chat image reference.');
+      $attachments=\LLC\Media\ImageReferences::resolve($contextMessages,$refs);
+      // Validate all non-image overrides before uploading anything. Placeholders never reach ComfyUI.
+      $slots=array_slice(['input_image','input_image_2'],0,$count);
+      foreach ($slots as $slot) $args[$slot]='pending-upload';
+      $prepared=\LLC\Media\ComfyUI\VideoWorkflow::applyProfile($profile,$args,$mode);
+      $uploads=[];
+      $sendStatus('Uploading video source image(s)…');
+      foreach ($slots as $i=>$slot) $uploads[$slot]=llc_upload_video_source_image($db,$uid,$base,$attachments[$i]);
+      $workflow=\LLC\Media\ComfyUI\BindingExecutor::apply($prepared['workflow'],$prepared['plan']['bindings'],$uploads);
+    } else {
+      if (array_key_exists('images',$args)) throw new RuntimeException('Use video_from_image to animate existing images.');
+      $prepared=\LLC\Media\ComfyUI\VideoWorkflow::applyProfile($profile,$args,$mode);
+      $workflow=$prepared['workflow'];
+    }
+    $values=$prepared['values'];
+    $sendStatus('ComfyUI · '.$profile['name']);
+    $run=\LLC\Media\ComfyUI\Runner::runVideos($base,$workflow,(int)$cfg['timeout'],$sendStatus,[
+      'cancel_meta_factory'=>function(string $promptId) use ($uid,$base,&$cancelToken): array {
+        $cancelToken=llc_comfyui_cancel_register($uid,$base,$promptId);
+        return $cancelToken!==''?['cancel_action'=>'comfyui_cancel','cancel_server_id'=>'comfyui','cancel_job_id'=>$cancelToken]:[];
+      },
+    ]);
+    $out=[];
+    foreach ($run['videos'] as $v) {
+      $sendStatus('Downloading video…','','','','',['cancel_action'=>'','cancel_server_id'=>'','cancel_job_id'=>'']);
+      $file=llc_store_comfy_video($db,$uid,$base,$v);
+      $att=['id'=>'att_'.bin2hex(random_bytes(5)),'type'=>'video','generated'=>true,'model'=>'comfyui','meta'=>['prompt_id'=>$run['prompt_id'],'mode'=>$mode,'profile'=>$profile['name'],'fps'=>$values['fps']??null,'duration'=>$values['duration']??null,'frames'=>$values['frames']??null]]+$file;
+      llc_sse_send(['type'=>'attachment','attachment'=>$att]); $out[]=$file;
+    }
+    return ['ok'=>true,'provider'=>'comfyui','count'=>count($out),'attachments'=>$out,'note'=>'Video attached to the assistant message. Do not generate another video unless requested.'];
+  } catch (Throwable $e) {
+    $err=$e->getMessage(); $cancelled=str_contains(strtolower($err),'cancelled') || str_contains(strtolower($err),'canceled') || str_contains(strtolower($err),'interrupted');
+    return ['ok'=>false,'cancelled'=>$cancelled,'error'=>$err];
+  } finally { if ($cancelToken!=='') llc_comfyui_cancel_unregister($cancelToken); }
+}
 
 function llc_store_generated_file(PDO $db, string $uid, string $bytes, string $origName, string $mime): array {
   $dir = llc_uploads_dir();
@@ -4358,7 +4650,42 @@ function llc_comfyui_active_edit_config(PDO $db, array $u): array {
   return $profiles[0];
 }
 
+function llc_image_generation_is_configured(PDO $db, array $u): bool {
+  $provider = llc_image_cfg_get($db, $u, 'image_provider') ?? 'openai';
+  if ($provider === 'comfyui') {
+    $cfg = llc_comfyui_active_config($db, $u);
+    return trim((string)($cfg['url'] ?? '')) !== '' && trim((string)($cfg['workflow_json'] ?? '')) !== '';
+  }
+  if ($provider === 'sdcpp') return trim((string)(llc_image_cfg_get($db, $u, 'image_sdcpp_base_url') ?? 'http://127.0.0.1:1234/v1')) !== '';
+  if ($provider === 'openrouter') $key = llc_openrouter_image_cfg($db, $u)['key'];
+  elseif ($provider === 'openai') $key = llc_image_cfg_get($db, $u, 'image_api_key') ?? '';
+  else return false;
+  return trim($key) !== '' && trim($key) !== '********';
+}
+
+function llc_image_edit_provider(PDO $db, array $u): string {
+  $provider = llc_image_cfg_get($db, $u, 'image_edit_provider');
+  return in_array($provider, ['openrouter','openai','comfyui','sdcpp'], true) ? $provider : 'comfyui';
+}
+
+function llc_image_edit_openrouter_model(PDO $db, array $u): string {
+  return trim((string)(llc_image_cfg_get($db, $u, 'image_edit_openrouter_model') ?? '')) ?: 'google/gemini-3-pro-image-preview';
+}
+
+function llc_image_edit_openai_model(PDO $db, array $u): string {
+  return trim((string)(llc_image_cfg_get($db, $u, 'image_edit_openai_model') ?? '')) ?: 'gpt-image-2.6-sunburst';
+}
+
 function llc_image_edit_is_configured(PDO $db, array $u): bool {
+  if (llc_image_edit_provider($db, $u) === 'sdcpp') return trim(llc_sdcpp_cfg($db, $u, true)['base']) !== '';
+  if (llc_image_edit_provider($db, $u) === 'openai') {
+    $key = trim((string)(llc_image_cfg_get($db, $u, 'image_api_key') ?? ''));
+    return $key !== '' && $key !== '********' && llc_image_edit_openai_model($db, $u) !== '';
+  }
+  if (llc_image_edit_provider($db, $u) === 'openrouter') {
+    $cfg = llc_openrouter_image_cfg($db, $u);
+    return trim($cfg['key']) !== '' && trim($cfg['key']) !== '********' && llc_image_edit_openrouter_model($db, $u) !== '';
+  }
   $cfg = llc_comfyui_active_edit_config($db, $u);
   return trim((string)($cfg['url'] ?? '')) !== '' && trim((string)($cfg['workflow_json'] ?? '')) !== '';
 }
@@ -4490,6 +4817,9 @@ function llc_tool_image_edit_comfyui(PDO $db, string $uid, array $u, array $args
   }
 
   $bindings = llc_comfyui_profile_bindings($cfg, $workflow, 'edit');
+  $boundParams = array_column($bindings, 'param');
+  if (!array_intersect(['prompt','prompt_clip_l','prompt_t5xxl'], $boundParams)) return ['ok'=>false,'error'=>'ComfyUI editing workflow has no prompt binding. Run Auto-detect or add a manual prompt binding.'];
+  if (!in_array('input_image',$boundParams,true)) return ['ok'=>false,'error'=>'ComfyUI editing workflow has no unambiguous source image binding. Check the Editing profile and Bindings JSON.'];
 
   $imageBindingMeta = [];
   foreach ($bindings as $b) {
@@ -4646,6 +4976,15 @@ function llc_tool_image_edit_comfyui(PDO $db, string $uid, array $u, array $args
 }
 
 function llc_tool_image_edit(PDO $db, string $uid, array $u, array $args, array $contextMessages, callable $sendStatus): array {
+  if (llc_image_edit_provider($db, $u) === 'sdcpp') {
+    return llc_tool_image_edit_sdcpp($db, $uid, $u, $args, $contextMessages, $sendStatus);
+  }
+  if (llc_image_edit_provider($db, $u) === 'openai') {
+    return llc_tool_image_openai($db, $uid, $u, $args, $sendStatus, $contextMessages);
+  }
+  if (llc_image_edit_provider($db, $u) === 'openrouter') {
+    return llc_tool_image_generate_openrouter($db, $uid, $u, $args, $sendStatus, $contextMessages);
+  }
   return llc_tool_image_edit_comfyui($db, $uid, $u, $args, $contextMessages, $sendStatus);
 }
 
@@ -4737,6 +5076,7 @@ function llc_tool_image_generate_comfyui(PDO $db, string $uid, array $u, array $
 
   // Bindings
   $bindings = llc_comfyui_profile_bindings($comfyCfg, $workflow, 'generate');
+  if (!array_intersect(['prompt','prompt_clip_l','prompt_t5xxl'], array_column($bindings,'param'))) return ['ok'=>false,'error'=>'ComfyUI generation workflow has no prompt binding. Run Auto-detect or add a manual prompt binding.'];
 
   $workflow2 = \LLC\Media\ComfyUI\BindingExecutor::apply($workflow, $bindings, $params);
 
@@ -4844,65 +5184,72 @@ function llc_openrouter_image_cfg(PDO $db, array $u): array {
   ];
 }
 
-function llc_openrouter_size_to_image_config(string $size): array {
+// Translate the existing size setting to the unified Image API's normalized fields.
+function llc_openrouter_image_size_parameters(string $size): array {
   $size = trim($size);
   if ($size === '' || $size === 'auto') return [];
-
-  $aspect = '';
-  if (preg_match('/^(\d+)x(\d+)$/', $size, $m)) {
-    $w = max(1, (int)$m[1]);
-    $h = max(1, (int)$m[2]);
-    $g = function_exists('gmp_gcd') ? (int)gmp_strval(gmp_gcd($w, $h)) : 0;
-    if ($g <= 0) {
-      $a=$w; $b=$h;
-      while ($b !== 0) { $t=$a % $b; $a=$b; $b=$t; }
-      $g=max(1,$a);
-    }
-    $aspect = (int)($w/$g) . ':' . (int)($h/$g);
-  } elseif (preg_match('/^\d+:\d+$/', $size)) {
-    $aspect = $size;
+  if (preg_match('/^(\d+)x(\d+)$/iD', $size, $m)) {
+    $w = (int)$m[1]; $h = (int)$m[2];
+    if ($w < 1 || $h < 1) return [];
+    $a = $w; $b = $h;
+    while ($b !== 0) { $t = $a % $b; $a = $b; $b = $t; }
+    $max = max($w, $h);
+    $params = ['aspect_ratio'=>intdiv($w,$a) . ':' . intdiv($h,$a)];
+    if ($max >= 3000) $params['resolution'] = '4K';
+    elseif ($max >= 1400) $params['resolution'] = '2K';
+    elseif ($max >= 900) $params['resolution'] = '1K';
+    elseif ($max >= 700) $params['resolution'] = '768';
+    elseif ($max >= 500) $params['resolution'] = '512';
+    return $params;
   }
-
-  $cfg = [];
-  if ($aspect !== '') $cfg['aspect_ratio'] = $aspect;
-
-  // OpenRouter image_size is model dependent. Use conservative mapping only for common configured sizes.
-  if (preg_match('/^(\d+)x(\d+)$/', $size, $m)) {
-    $max = max((int)$m[1], (int)$m[2]);
-    if ($max >= 3000) $cfg['image_size'] = '4K';
-    elseif ($max >= 1400) $cfg['image_size'] = '2K';
-    elseif ($max >= 700) $cfg['image_size'] = '1K';
-  } elseif (in_array($size, ['0.5K','1K','2K','4K'], true)) {
-    $cfg['image_size'] = $size;
-  }
-
-  return $cfg;
+  if (preg_match('/^([1-9]\d*):([1-9]\d*)$/D', $size)) return ['aspect_ratio'=>$size];
+  $tier = strtoupper($size);
+  if ($tier === '0.5K') $tier = '512';
+  return in_array($tier, ['512','768','1K','1.5K','2K','4K'], true) ? ['resolution'=>$tier] : [];
 }
 
-function llc_tool_image_generate_openrouter(PDO $db, string $uid, array $u, array $args, callable $sendStatus): array {
+// Shared OpenRouter image transport. A non-null edit context enables image editing.
+function llc_tool_image_generate_openrouter(PDO $db, string $uid, array $u, array $args, callable $sendStatus, ?array $editContext = null): array {
+  $editing = $editContext !== null;
   $cfg = llc_openrouter_image_cfg($db, $u);
   $base = $cfg['base'];
   $key = $cfg['key'];
-  if (trim($key) === '') {
-    return ['ok'=>false,'error'=>'No OpenRouter API key configured (Settings → Image → OpenRouter).'];
+  if (trim($key) === '' || trim($key) === '********') {
+    return ['ok'=>false,'error'=>'No OpenRouter API key configured (Settings → Image).'];
   }
 
-  $model = trim((string)($cfg['model'] ?: 'google/gemini-3-pro-image-preview'));
+  $model = $editing ? llc_image_edit_openrouter_model($db, $u) : trim((string)($cfg['model'] ?: 'google/gemini-3-pro-image-preview'));
   if ($model === '') $model = 'google/gemini-3-pro-image-preview';
 
   $prompt = (string)($args['prompt'] ?? '');
-  if (trim($prompt) === '') return ['ok'=>false,'error'=>'image_generate: missing prompt'];
+  if (trim($prompt) === '') return ['ok'=>false,'error'=>($editing ? 'image_edit' : 'image_generate') . ': missing prompt'];
 
-  $size = (string)($args['size'] ?? (llc_image_cfg_get($db, $u, 'image_size') ?? 'auto'));
-  $imageConfig = llc_openrouter_size_to_image_config($size);
-
+  $inputReferences = [];
+  if ($editing) {
+    $refs = $args['images'] ?? null;
+    if (!is_array($refs) || count($refs) < 1 || count($refs) > 4) return ['ok'=>false,'error'=>'image_edit: select 1–4 source image references explicitly.'];
+    foreach ($refs as $ref) if (!is_string($ref) || trim($ref) === '') return ['ok'=>false,'error'=>'image_edit: invalid image reference'];
+    try { $attachments = \LLC\Media\ImageReferences::resolve($editContext, $refs); }
+    catch (Throwable $e) { return ['ok'=>false,'error'=>$e->getMessage()]; }
+    foreach ($attachments as $attachment) {
+      $dataUrl = llc_try_data_url_from_attachment($attachment);
+      if (!preg_match('~^data:image/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\r\n]+$~iD', $dataUrl)) {
+        return ['ok'=>false,'error'=>'image_edit: could not read source image or unsupported image format (PNG, JPEG, WebP, GIF expected): ' . (string)($attachment['name'] ?? '')];
+      }
+      if (stripos($dataUrl, 'data:image/jpg;') === 0) $dataUrl = 'data:image/jpeg;' . substr($dataUrl, 15);
+      $inputReferences[] = ['type'=>'image_url','image_url'=>['url'=>$dataUrl]];
+    }
+  }
+  // Do not impose generation defaults on existing images.
+  $size = (string)($args['size'] ?? ($editing ? 'auto' : (llc_image_cfg_get($db, $u, 'image_size') ?? 'auto')));
   $payload = [
     'model' => $model,
-    'messages' => [[ 'role' => 'user', 'content' => $prompt ]],
-    'modalities' => ['image', 'text'],
+    'prompt' => $prompt,
+    'response_format' => 'b64_json',
     'stream' => false,
   ];
-  if (!empty($imageConfig)) $payload['image_config'] = $imageConfig;
+  if ($editing) $payload['input_references'] = $inputReferences;
+  $payload += llc_openrouter_image_size_parameters($size);
 
   $hdrs = [
     'Content-Type: application/json',
@@ -4915,48 +5262,25 @@ function llc_tool_image_generate_openrouter(PDO $db, string $uid, array $u, arra
     $hdrs[] = 'HTTP-Referer: ' . $scheme . '://' . (string)$_SERVER['HTTP_HOST'];
   }
 
-  $sendStatus('Calling OpenRouter image model…');
+  $sendStatus(($editing ? 'Calling OpenRouter image editing model: ' : 'Calling OpenRouter image model: ') . $model . ' (/images)');
 
-  $callOpenRouter = function(array $pl) use ($base, $hdrs): array {
-    $ch = curl_init($base . '/chat/completions');
-    curl_setopt_array($ch, [
-      CURLOPT_POST => true,
-      CURLOPT_HTTPHEADER => $hdrs,
-      CURLOPT_POSTFIELDS => json_encode($pl, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES),
-      CURLOPT_RETURNTRANSFER => true,
-      CURLOPT_TIMEOUT => 180,
-      CURLOPT_CONNECTTIMEOUT => 20,
-    ]);
-    $raw = curl_exec($ch);
-    $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-    $err = curl_error($ch);
-    curl_close($ch);
-    return ['raw'=>$raw, 'code'=>$code, 'err'=>$err];
-  };
-
-  $resp = $callOpenRouter($payload);
-  $raw = $resp['raw'];
-  $code = (int)$resp['code'];
-  $err = (string)$resp['err'];
-  $j = null;
-  $hadError = false;
-
-  if ($raw === false || $raw === null) {
-    $hadError = true;
-  } else {
-    $j = json_decode((string)$raw, true);
-    if (!is_array($j) || isset($j['error']) || ($code !== 0 && ($code < 200 || $code >= 300))) $hadError = true;
-  }
-
-  // Some OpenRouter image-only models reject text output modality. Retry once with image-only.
-  if ($hadError && ($payload['modalities'] ?? null) === ['image', 'text']) {
-    $payload['modalities'] = ['image'];
-    $resp = $callOpenRouter($payload);
-    $raw = $resp['raw'];
-    $code = (int)$resp['code'];
-    $err = (string)$resp['err'];
-    $j = is_string($raw) ? json_decode($raw, true) : null;
-  }
+  // One paid request only. Never retry a generation/edit on ambiguous failures.
+  $body = json_encode($payload, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+  if ($body === false) return ['ok'=>false,'error'=>'OpenRouter image: could not encode request'];
+  $ch = curl_init($base . '/images');
+  curl_setopt_array($ch, [
+    CURLOPT_POST => true,
+    CURLOPT_HTTPHEADER => $hdrs,
+    CURLOPT_POSTFIELDS => $body,
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_TIMEOUT => 180,
+    CURLOPT_CONNECTTIMEOUT => 20,
+  ]);
+  $raw = curl_exec($ch);
+  $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+  $err = curl_error($ch);
+  curl_close($ch);
+  $j = is_string($raw) ? json_decode($raw, true) : null;
 
   if ($raw === false || $raw === null) {
     $msg = $err ?: 'unknown cURL error';
@@ -4965,50 +5289,36 @@ function llc_tool_image_generate_openrouter(PDO $db, string $uid, array $u, arra
   }
 
   if (!is_array($j)) {
-    $snip = trim(substr((string)$raw, 0, 800));
-    return ['ok'=>false,'error'=>'OpenRouter image: invalid JSON (HTTP ' . $code . ').' . ($snip !== '' ? ' Response: ' . $snip : '')];
+    return ['ok'=>false,'error'=>'OpenRouter image: invalid JSON (HTTP ' . $code . ').'];
   }
   if (isset($j['error'])) {
     $msg = is_array($j['error']) ? (string)($j['error']['message'] ?? 'error') : (string)$j['error'];
     return ['ok'=>false,'error'=>'OpenRouter image error (HTTP ' . $code . '): ' . $msg];
   }
   if ($code !== 0 && ($code < 200 || $code >= 300)) {
-    return ['ok'=>false,'error'=>'OpenRouter image error (HTTP ' . $code . '): ' . json_encode($j, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES)];
+    return ['ok'=>false,'error'=>'OpenRouter image error (HTTP ' . $code . ')'];
   }
 
-  $msg = $j['choices'][0]['message'] ?? [];
-  $images = is_array($msg) ? ($msg['images'] ?? null) : null;
+  $images = $j['data'] ?? null;
   if (!is_array($images) || count($images) === 0) {
-    return ['ok'=>false,'error'=>'OpenRouter image: no images returned'];
+    return ['ok'=>false,'error'=>'OpenRouter image: no images returned from /images'];
   }
 
   $out = [];
   $i = 0;
+  $formats = ['image/png'=>'png', 'image/jpeg'=>'jpg', 'image/webp'=>'webp', 'image/gif'=>'gif'];
   foreach ($images as $img) {
-    if (!is_array($img)) continue;
+    if (!is_array($img) || !is_string($img['b64_json'] ?? null)) continue;
     $i++;
-    $dataUrl = '';
-    if (isset($img['image_url']['url']) && is_string($img['image_url']['url'])) $dataUrl = $img['image_url']['url'];
-    elseif (isset($img['imageUrl']['url']) && is_string($img['imageUrl']['url'])) $dataUrl = $img['imageUrl']['url'];
-    elseif (isset($img['url']) && is_string($img['url'])) $dataUrl = $img['url'];
+    $bytes = base64_decode($img['b64_json'], true);
+    if ($bytes === false || $bytes === '') continue;
+    // Store only verified raster images, not arbitrary data or active SVG documents.
+    $info = @getimagesizefromstring($bytes);
+    $mime = is_array($info) ? (string)($info['mime'] ?? '') : '';
+    if (!isset($formats[$mime])) continue;
+    $ext = $formats[$mime];
 
-    $bytes = '';
-    $mime = 'image/png';
-    $ext = 'png';
-    if (preg_match('#^data:(image/[^;]+);base64,(.+)$#s', $dataUrl, $m)) {
-      $mime = strtolower($m[1]);
-      $decoded = base64_decode($m[2], true);
-      if ($decoded !== false) $bytes = $decoded;
-    } elseif (preg_match('#^[A-Za-z0-9+/=\r\n]+$#', $dataUrl) && strlen($dataUrl) > 100) {
-      $decoded = base64_decode($dataUrl, true);
-      if ($decoded !== false) $bytes = $decoded;
-    }
-
-    if ($bytes === '') continue;
-    if (str_contains($mime, 'jpeg') || str_contains($mime, 'jpg')) $ext = 'jpg';
-    elseif (str_contains($mime, 'webp')) $ext = 'webp';
-
-    $name = 'generated-openrouter-' . gmdate('Ymd-His') . '-' . $i . '.' . $ext;
+    $name = ($editing ? 'edited-openrouter-' : 'generated-openrouter-') . gmdate('Ymd-His') . '-' . $i . '.' . $ext;
     $sendStatus('Saving image…');
     $file = llc_store_generated_file($db, $uid, $bytes, $name, $mime);
 
@@ -5028,11 +5338,12 @@ function llc_tool_image_generate_openrouter(PDO $db, string $uid, array $u, arra
     $out[] = $att;
   }
 
-  if (count($out) === 0) return ['ok'=>false,'error'=>'OpenRouter image: no decodable image returned'];
+  if (count($out) === 0) return ['ok'=>false,'error'=>'OpenRouter image: no decodable raster image returned (PNG, JPEG, WebP or GIF expected)'];
 
   return [
     'ok' => true,
     'provider' => 'openrouter',
+    'mode' => $editing ? 'edit' : 'generate',
     'model' => $model,
     'count' => count($out),
     'attachments' => array_map(function($a){ return [
@@ -5172,8 +5483,17 @@ function llc_sdcpp_normalize_base_url(string $base): string {
   return $base;
 }
 
-function llc_sdcpp_cfg(PDO $db, array $u): array {
+function llc_sdcpp_cfg(PDO $db, array $u, bool $editing = false): array {
   $base = (string)(llc_image_cfg_get($db, $u, 'image_sdcpp_base_url') ?? 'http://127.0.0.1:1234/v1');
+  if ($editing) {
+    $editBase = trim((string)(llc_image_cfg_get($db, $u, 'image_edit_sdcpp_base_url') ?? ''));
+    return [
+      'base' => llc_sdcpp_normalize_base_url($editBase !== '' ? $editBase : $base),
+      // Do not forward the generation server's credentials to a different server.
+      'key' => (string)(llc_image_cfg_get($db, $u, $editBase !== '' ? 'image_edit_sdcpp_api_key' : 'image_sdcpp_api_key') ?? ''),
+      'model' => (string)(llc_image_cfg_get($db, $u, 'image_edit_sdcpp_model') ?? 'sd-cpp-local'),
+    ];
+  }
   return [
     'base' => llc_sdcpp_normalize_base_url($base),
     'key' => (string)(llc_image_cfg_get($db, $u, 'image_sdcpp_api_key') ?? ''),
@@ -5181,34 +5501,82 @@ function llc_sdcpp_cfg(PDO $db, array $u): array {
   ];
 }
 
-function llc_tool_image_generate_sdcpp(PDO $db, string $uid, array $u, array $args, callable $sendStatus): array {
+// The OpenAI-compatible edit route expects repeated, literal image[] parts.
+// PHP's associative CURLOPT_POSTFIELDS cannot represent repeated field names.
+function llc_sdcpp_edit_multipart(array $payload, array $images): array {
+  $boundary = 'llc-sdcpp-' . bin2hex(random_bytes(24));
+  $body = '';
+  foreach ($payload as $name => $value) {
+    $body .= "--{$boundary}\r\nContent-Disposition: form-data; name=\"{$name}\"\r\n\r\n" . (string)$value . "\r\n";
+  }
+  foreach ($images as $i => $image) {
+    $ext = $image['mime'] === 'image/jpeg' ? 'jpg' : 'png';
+    $filename = 'source-' . ($i + 1) . '.' . $ext;
+    $body .= "--{$boundary}\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"{$filename}\"\r\nContent-Type: " . $image['mime'] . "\r\n\r\n" . $image['bytes'] . "\r\n";
+  }
+  return [$body . "--{$boundary}--\r\n", 'multipart/form-data; boundary=' . $boundary];
+}
+
+function llc_tool_image_edit_sdcpp(PDO $db, string $uid, array $u, array $args, array $contextMessages, callable $sendStatus): array {
+  if (trim((string)($args['prompt'] ?? '')) === '') return ['ok'=>false,'error'=>'image_edit: missing prompt'];
+  $refs = $args['images'] ?? null;
+  if (!is_array($refs) || count($refs) < 1 || count($refs) > 4) return ['ok'=>false,'error'=>'image_edit: select 1–4 source image references explicitly.'];
+  foreach ($refs as $ref) if (!is_string($ref) || trim($ref) === '') return ['ok'=>false,'error'=>'image_edit: invalid image reference'];
+  try { $attachments = \LLC\Media\ImageReferences::resolve($contextMessages, $refs); }
+  catch (Throwable $e) { return ['ok'=>false,'error'=>$e->getMessage()]; }
+  $images = [];
+  $total = 0;
+  foreach ($attachments as $attachment) {
+    $dataUrl = llc_try_data_url_from_attachment($attachment);
+    if (!preg_match('~^data:image/(?:png|jpe?g);base64,([A-Za-z0-9+/=\r\n]+)$~iD', $dataUrl, $m)) {
+      return ['ok'=>false,'error'=>'image_edit: source must be a readable PNG or JPEG: ' . (string)($attachment['name'] ?? '')];
+    }
+    $bytes = base64_decode($m[1], true);
+    unset($dataUrl, $m);
+    $info = is_string($bytes) ? @getimagesizefromstring($bytes) : false;
+    if (!$info || !in_array($info['mime'], ['image/png','image/jpeg'], true)) return ['ok'=>false,'error'=>'image_edit: invalid PNG/JPEG source image'];
+    $total += strlen($bytes);
+    if ($total > 50 * 1024 * 1024) return ['ok'=>false,'error'=>'image_edit: combined source images exceed 50 MiB'];
+    $images[] = ['bytes'=>$bytes,'mime'=>$info['mime'],'width'=>$info[0],'height'=>$info[1]];
+  }
+  return llc_tool_image_generate_sdcpp($db, $uid, $u, $args, $sendStatus, $images);
+}
+
+function llc_tool_image_generate_sdcpp(PDO $db, string $uid, array $u, array $args, callable $sendStatus, array $editImages = []): array {
+  $editing = !empty($editImages);
+  if ($editing && isset($args['__llc_context_text'])) {
+    // Recognize explicit German step directives without changing generation parsing.
+    $args['__llc_context_text'] = preg_replace('/\bSchritt(?:e|en)?\b/iu', 'steps', (string)$args['__llc_context_text']) ?? $args['__llc_context_text'];
+  }
   $args = llc_sdcpp_args_with_prompt_overrides($args);
-  $cfg = llc_sdcpp_cfg($db, $u);
+  $cfg = llc_sdcpp_cfg($db, $u, $editing);
   $base = $cfg['base'];
   $key = $cfg['key'];
   $model = trim((string)($cfg['model'] ?: 'flux-2-klein-base-4b-Q8_0.gguf'));
   if ($model === '') $model = 'flux-2-klein-base-4b-Q8_0.gguf';
 
   $prompt = trim((string)($args['prompt'] ?? ''));
-  if ($prompt === '') return ['ok'=>false,'error'=>'image_generate: missing prompt'];
+  if ($prompt === '') return ['ok'=>false,'error'=>($editing ? 'image_edit' : 'image_generate') . ': missing prompt'];
 
-  $width = (int)($args['width'] ?? (llc_image_cfg_get($db, $u, 'image_sdcpp_width') ?? 512));
-  $height = (int)($args['height'] ?? (llc_image_cfg_get($db, $u, 'image_sdcpp_height') ?? 512));
-  $n = (int)($args['n'] ?? $args['batch_size'] ?? (llc_image_cfg_get($db, $u, 'image_sdcpp_batch') ?? 1));
-  $seed = (int)($args['seed'] ?? (llc_image_cfg_get($db, $u, 'image_sdcpp_seed') ?? -1));
+  // Editing and generation use independent defaults with the same parameter layout.
+  $prefix = $editing ? 'image_edit_sdcpp_' : 'image_sdcpp_';
+  $width = (int)($args['width'] ?? (llc_image_cfg_get($db, $u, $prefix . 'width') ?? 512));
+  $height = (int)($args['height'] ?? (llc_image_cfg_get($db, $u, $prefix . 'height') ?? 512));
+  $n = (int)($args['n'] ?? $args['batch_size'] ?? (llc_image_cfg_get($db, $u, $prefix . 'batch') ?? 1));
+  $seed = (int)($args['seed'] ?? (llc_image_cfg_get($db, $u, $prefix . 'seed') ?? -1));
   $stepsExplicit = !empty($args['__llc_sdcpp_steps_explicit']);
-  $steps = $stepsExplicit ? (int)$args['steps'] : null;
+  $steps = $stepsExplicit && isset($args['steps']) ? (int)$args['steps'] : ($editing ? (int)(llc_image_cfg_get($db, $u, $prefix . 'steps') ?? 20) : null);
   $cfgScaleExplicit = array_key_exists('cfg_scale', $args);
   $guidanceExplicit = array_key_exists('guidance', $args);
-  $cfgScale = (float)($args['cfg_scale'] ?? (llc_image_cfg_get($db, $u, 'image_sdcpp_cfg_scale') ?? 7));
-  $guidance = (float)($args['guidance'] ?? (llc_image_cfg_get($db, $u, 'image_sdcpp_guidance') ?? 3.5));
-  $negative = (string)($args['negative_prompt'] ?? (llc_image_cfg_get($db, $u, 'image_sdcpp_negative_prompt') ?? ''));
-  $sampling = (string)($args['sampling_method'] ?? (llc_image_cfg_get($db, $u, 'image_sdcpp_sampling_method') ?? ''));
-  $scheduler = (string)($args['scheduler'] ?? (llc_image_cfg_get($db, $u, 'image_sdcpp_scheduler') ?? ''));
-  $flowShift = (string)($args['flow_shift'] ?? (llc_image_cfg_get($db, $u, 'image_sdcpp_flow_shift') ?? ''));
-  $extraRaw = trim((string)(llc_image_cfg_get($db, $u, 'image_sdcpp_extra_args') ?? ''));
-  $timeoutSec = (int)(llc_image_cfg_get($db, $u, 'image_sdcpp_timeout_sec') ?? '900');
-  $autoVaeTiling = (int)(llc_image_cfg_get($db, $u, 'image_sdcpp_auto_vae_tiling_768') ?? '1') !== 0;
+  $cfgScale = (float)($args['cfg_scale'] ?? (llc_image_cfg_get($db, $u, $prefix . 'cfg_scale') ?? 7));
+  $guidance = (float)($args['guidance'] ?? (llc_image_cfg_get($db, $u, $prefix . 'guidance') ?? 3.5));
+  $negative = (string)($args['negative_prompt'] ?? (llc_image_cfg_get($db, $u, $prefix . 'negative_prompt') ?? ''));
+  $sampling = (string)($args['sampling_method'] ?? (llc_image_cfg_get($db, $u, $prefix . 'sampling_method') ?? ''));
+  $scheduler = (string)($args['scheduler'] ?? (llc_image_cfg_get($db, $u, $prefix . 'scheduler') ?? ''));
+  $flowShift = (string)($args['flow_shift'] ?? (llc_image_cfg_get($db, $u, $prefix . 'flow_shift') ?? ''));
+  $extraRaw = trim((string)(llc_image_cfg_get($db, $u, $prefix . 'extra_args') ?? ''));
+  $timeoutSec = (int)(llc_image_cfg_get($db, $u, $prefix . 'timeout_sec') ?? '900');
+  $autoVaeTiling = (int)(llc_image_cfg_get($db, $u, $prefix . 'auto_vae_tiling_768') ?? '1') !== 0;
 
   if ($width < 64) $width = 64; if ($width > 4096) $width = 4096;
   if ($height < 64) $height = 64; if ($height > 4096) $height = 4096;
@@ -5227,15 +5595,20 @@ function llc_tool_image_generate_sdcpp(PDO $db, string $uid, array $u, array $ar
     'batch_count' => $n,
   ];
 
+  if ($editing && array_key_exists('strength', $args)) {
+    $strength = llc_sdcpp_parse_float($args['strength'], 0.0, 1.0);
+    if ($strength === null) return ['ok'=>false,'error'=>'image_edit: strength must be between 0 and 1'];
+    $extraObj['strength'] = $strength;
+  }
   $sampleParams = [];
-  if ($stepsExplicit && $steps !== null) $sampleParams['sample_steps'] = $steps;
+  if (($editing || $stepsExplicit) && $steps !== null) $sampleParams['sample_steps'] = $steps;
   if (trim($sampling) !== '') $sampleParams['sample_method'] = trim($sampling);
   if (trim($scheduler) !== '') $sampleParams['scheduler'] = trim($scheduler);
   if (trim($flowShift) !== '') $sampleParams['flow_shift'] = is_numeric($flowShift) ? (float)$flowShift : trim($flowShift);
-  if ($cfgScaleExplicit || $guidanceExplicit) {
+  if ($editing || $cfgScaleExplicit || $guidanceExplicit) {
     $sampleParams['guidance'] = [];
-    if ($cfgScaleExplicit) $sampleParams['guidance']['txt_cfg'] = $cfgScale;
-    if ($guidanceExplicit) $sampleParams['guidance']['distilled_guidance'] = $guidance;
+    if ($editing || $cfgScaleExplicit) $sampleParams['guidance']['txt_cfg'] = $cfgScale;
+    if ($editing || $guidanceExplicit) $sampleParams['guidance']['distilled_guidance'] = $guidance;
   }
   if (!empty($sampleParams)) $extraObj['sample_params'] = $sampleParams;
 
@@ -5279,20 +5652,32 @@ function llc_tool_image_generate_sdcpp(PDO $db, string $uid, array $u, array $ar
     'response_format' => 'b64_json',
   ];
 
-  $stepsLabel = ($stepsExplicit && $steps !== null) ? (string)$steps : 'server default';
-  $vaeLabel = (!empty($extraObj['vae_tiling_params']['enabled'])) ? ', vae tiling on' : ($autoVaeTiling ? ', vae tiling auto off for size' : ', vae tiling disabled');
-  $sendStatus('stable-diffusion.cpp params sent: ' . $width . 'x' . $height . ', steps ' . $stepsLabel . ', seed ' . $seed . ', batch ' . $n . $vaeLabel . (isset($args['__llc_context_text']) ? ' (parsed user message)' : ''));
+  if ($editing) {
+    $payload['output_format'] = 'png';
+    unset($payload['response_format'], $payload['model']);
+  }
 
-  $hdrs = ['Content-Type: application/json', 'Accept: application/json'];
+  $stepsLabel = isset($extraObj['sample_params']['sample_steps']) ? (string)$extraObj['sample_params']['sample_steps'] : 'server default';
+  $vaeLabel = (!empty($extraObj['vae_tiling_params']['enabled'])) ? ', vae tiling on' : ($autoVaeTiling ? ', vae tiling auto off for size' : ', vae tiling disabled');
+  $sendStatus('stable-diffusion.cpp params sent: ' . ($width . 'x' . $height) . ', steps ' . $stepsLabel . ', seed ' . $seed . ', batch ' . $n . $vaeLabel . (isset($args['__llc_context_text']) ? ' (parsed user message)' : ''));
+
+  if ($editing) {
+    [$requestBody, $contentType] = llc_sdcpp_edit_multipart($payload, $editImages);
+    unset($editImages);
+  } else {
+    $requestBody = json_encode($payload, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+    $contentType = 'application/json';
+  }
+  $hdrs = ['Content-Type: ' . $contentType, 'Accept: application/json'];
   if (trim($key) !== '' && trim($key) !== '********') $hdrs[] = 'Authorization: Bearer ' . $key;
 
-  $sendStatus('Calling stable-diffusion.cpp image server…');
+  $sendStatus($editing ? 'Calling stable-diffusion.cpp image edit server…' : 'Calling stable-diffusion.cpp image server…');
 
-  $ch = curl_init($base . '/images/generations');
+  $ch = curl_init($base . ($editing ? '/images/edits' : '/images/generations'));
   curl_setopt_array($ch, [
     CURLOPT_POST => true,
     CURLOPT_HTTPHEADER => $hdrs,
-    CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES),
+    CURLOPT_POSTFIELDS => $requestBody,
     CURLOPT_RETURNTRANSFER => true,
     CURLOPT_TIMEOUT => $timeoutSec,
     CURLOPT_CONNECTTIMEOUT => 20,
@@ -5349,7 +5734,7 @@ function llc_tool_image_generate_sdcpp(PDO $db, string $uid, array $u, array $ar
     if (str_contains($mime, 'jpeg') || str_contains($mime, 'jpg')) $ext = 'jpg';
     elseif (str_contains($mime, 'webp')) $ext = 'webp';
 
-    $name = 'generated-sdcpp-' . gmdate('Ymd-His') . '-' . $i . '.' . $ext;
+    $name = ($editing ? 'edited-sdcpp-' : 'generated-sdcpp-') . gmdate('Ymd-His') . '-' . $i . '.' . $ext;
     $sendStatus('Saving image…');
     $file = llc_store_generated_file($db, $uid, $bytes, $name, $mime);
     $att = [
@@ -5397,27 +5782,62 @@ function llc_tool_image_generate(PDO $db, string $uid, array $u, array $args, ca
     return ['ok'=>false,'error'=>'Image provider not supported: ' . $provider];
   }
 
+  return llc_tool_image_openai($db, $uid, $u, $args, $sendStatus);
+}
+
+function llc_openai_image_is_official(string $base): bool {
+  return strtolower((string)parse_url($base, PHP_URL_HOST)) === 'api.openai.com';
+}
+
+function llc_openai_image_model_retired(string $model): bool {
+  return preg_match('/^(?:dall-e-(?:2|3)|gpt-image-1(?:\.5|-mini)?|chatgpt-image-latest)(?:$|-)/iD', trim($model)) === 1;
+}
+
+function llc_openai_image_model_modern(string $model): bool {
+  return preg_match('/^gpt-image-(?:[2-9]|[1-9]\d+)(?:$|[.\-])/i', $model) === 1;
+}
+
+function llc_openai_image_extended_quality(string $model): bool {
+  return preg_match('/^gpt-image-2\.[56]-(?:sunburst|flare)(?:$|-)/i', $model) === 1;
+}
+
+function llc_openai_image_valid_size(string $size): bool {
+  if (!preg_match('/^(\d{1,4})x(\d{1,4})$/D', $size, $m)) return false;
+  $w = (int)$m[1]; $h = (int)$m[2];
+  return min($w,$h) > 0 && max($w,$h) <= 3840 && $w % 16 === 0 && $h % 16 === 0
+    && max($w,$h) <= 3 * min($w,$h) && $w*$h >= 655360 && $w*$h <= 8294400;
+}
+
+function llc_tool_image_openai(PDO $db, string $uid, array $u, array $args, callable $sendStatus, ?array $editContext = null): array {
+  $editing = $editContext !== null;
   $base = trim((string)(llc_image_cfg_get($db, $u, 'image_base_url') ?? 'https://api.openai.com/v1'));
   if ($base === '') $base = 'https://api.openai.com/v1';
   $base = rtrim($base, '/');
 
   $key = (string)(llc_image_cfg_get($db, $u, 'image_api_key') ?? '');
-  if (trim($key) === '') {
+  if (trim($key) === '' || trim($key) === '********') {
     return ['ok'=>false,'error'=>'No API key configured (Settings → Image).'];
   }
 
-  $model = (string)(llc_image_cfg_get($db, $u, 'image_model') ?? 'gpt-image-2');
-  if ($model === '') $model = 'gpt-image-2';
+  $model = $editing ? llc_image_edit_openai_model($db, $u) : (trim((string)(llc_image_cfg_get($db, $u, 'image_model') ?? '')) ?: 'gpt-image-2.6-sunburst');
+  $official = llc_openai_image_is_official($base);
+  if ($official && llc_openai_image_model_retired($model)) {
+    return ['ok'=>false,'error'=>'OpenAI image model ' . $model . ' has been retired. Select a current GPT Image model in Settings → Image.'];
+  }
+  if ($editing && $official && !llc_openai_image_model_modern($model)) {
+    return ['ok'=>false,'error'=>'Select a current GPT Image editing model in Settings → Image → Editing.'];
+  }
 
   $prompt = (string)($args['prompt'] ?? '');
+  if (trim($prompt) === '') return ['ok'=>false,'error'=>($editing ? 'image_edit' : 'image_generate') . ': missing prompt'];
   $n = (int)($args['n'] ?? 1);
   if ($n < 1) $n = 1;
   if ($n > 4) $n = 4;
 
-  $size = (string)($args['size'] ?? (llc_image_cfg_get($db, $u, 'image_size') ?? 'auto'));
-  $quality = (string)($args['quality'] ?? (llc_image_cfg_get($db, $u, 'image_quality') ?? 'auto'));
-  $background = (string)($args['background'] ?? (llc_image_cfg_get($db, $u, 'image_background') ?? 'auto'));
-  $outFmt = (string)($args['output_format'] ?? (llc_image_cfg_get($db, $u, 'image_output_format') ?? 'png'));
+  $size = (string)($args['size'] ?? ($editing ? 'auto' : (llc_image_cfg_get($db, $u, 'image_size') ?? 'auto')));
+  $quality = (string)($args['quality'] ?? ($editing ? 'auto' : (llc_image_cfg_get($db, $u, 'image_quality') ?? 'auto')));
+  $background = (string)($args['background'] ?? ($editing ? 'auto' : (llc_image_cfg_get($db, $u, 'image_background') ?? 'auto')));
+  $outFmt = (string)($args['output_format'] ?? ($editing ? 'png' : (llc_image_cfg_get($db, $u, 'image_output_format') ?? 'png')));
   if ($outFmt === '') $outFmt = 'png';
 
   // DALL·E 3 supports only n=1.
@@ -5435,7 +5855,12 @@ function llc_tool_image_generate(PDO $db, string $uid, array $u, array $args, ca
   $isDalle2 = str_starts_with($model, 'dall-e-2');
 
   // Validate size/quality per model family to avoid needless API errors.
-  if ($size !== '' && $size !== 'auto') {
+  if ($size !== '' && $size !== 'auto' && llc_openai_image_model_modern($model)) {
+    if (!llc_openai_image_valid_size($size)) {
+      if (isset($args['size'])) return ['ok'=>false,'error'=>'Unsupported OpenAI image size: ' . $size . '. Use auto or a valid WIDTHxHEIGHT (multiples of 16, maximum edge 3840, aspect ratio up to 3:1, 655360–8294400 pixels).'];
+      $size = 'auto';
+    }
+  } elseif ($size !== '' && $size !== 'auto') {
     $allowed = [];
     if ($isGptImage) $allowed = ['1024x1024','1536x1024','1024x1536'];
     elseif ($isDalle3) $allowed = ['1024x1024','1792x1024','1024x1792'];
@@ -5445,10 +5870,13 @@ function llc_tool_image_generate(PDO $db, string $uid, array $u, array $args, ca
 
   if ($quality !== '' && $quality !== 'auto') {
     $allowedQ = [];
-    if ($isGptImage) $allowedQ = ['high','medium','low'];
+    if ($isGptImage) $allowedQ = llc_openai_image_extended_quality($model) ? ['high','medium','low','xhigh','max'] : ['high','medium','low'];
     elseif ($isDalle3) $allowedQ = ['hd','standard'];
     elseif ($isDalle2) $allowedQ = ['standard'];
-    if (!in_array($quality, $allowedQ, true)) $quality = 'auto';
+    if (!in_array($quality, $allowedQ, true)) {
+      if (isset($args['quality']) && llc_openai_image_model_modern($model)) return ['ok'=>false,'error'=>'Quality ' . $quality . ' is not supported by ' . $model . '.'];
+      $quality = 'auto';
+    }
   }
 
   if ($size !== '' && $size !== 'auto') $payload['size'] = $size;
@@ -5457,28 +5885,58 @@ function llc_tool_image_generate(PDO $db, string $uid, array $u, array $args, ca
 
   if ($isGptImage) {
     if ($background !== '' && $background !== 'auto' && in_array($background, ['transparent','opaque'], true)) $payload['background'] = $background;
+    if ($background === 'transparent' && $outFmt === 'jpeg') {
+      return ['ok'=>false,'error'=>'Transparent backgrounds require PNG or WebP output.'];
+    }
     if ($outFmt !== '' && in_array($outFmt, ['png','jpeg','webp'], true)) $payload['output_format'] = $outFmt;
+    elseif (llc_openai_image_model_modern($model) && isset($args['output_format'])) return ['ok'=>false,'error'=>'Supported output formats in this integration: PNG, JPEG, WebP.'];
+    if (preg_match('/^gpt-image-2\.6-(?:sunburst|flare)(?:$|-)/i', $model) && in_array($args['complexity'] ?? '', ['low','medium','high'], true)) $payload['complexity'] = $args['complexity'];
+    if (in_array($outFmt, ['jpeg','webp'], true) && isset($args['output_compression'])) $payload['output_compression'] = max(0,min(100,(int)$args['output_compression']));
   } elseif ($isDalle) {
     // Prefer base64 to avoid expiring URLs.
     $payload['response_format'] = 'b64_json';
   }
 
-  $url = $base . '/images/generations';
+  if ($editing) {
+    $refs = $args['images'] ?? null;
+    if (!is_array($refs) || count($refs) < 1 || count($refs) > 4) return ['ok'=>false,'error'=>'image_edit: select 1–4 source image references explicitly.'];
+    foreach ($refs as $ref) if (!is_string($ref) || trim($ref) === '') return ['ok'=>false,'error'=>'image_edit: invalid image reference'];
+    try { $attachments = \LLC\Media\ImageReferences::resolve($editContext, $refs); }
+    catch (Throwable $e) { return ['ok'=>false,'error'=>$e->getMessage()]; }
+    $payload['images'] = [];
+    foreach ($attachments as $attachment) {
+      $dataUrl = llc_try_data_url_from_attachment($attachment);
+      if (strlen($dataUrl) > 20971520) return ['ok'=>false,'error'=>'image_edit: source exceeds the OpenAI JSON image_url limit (20 MiB encoded; use a smaller source image).'];
+      if (!preg_match('~^data:image/(?:png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$~iD', $dataUrl, $matches)) return ['ok'=>false,'error'=>'image_edit: could not read source image (PNG, JPEG or WebP required): ' . (string)($attachment['name'] ?? '')];
+      $bytes = base64_decode($matches[1], true);
+      $info = is_string($bytes) ? @getimagesizefromstring($bytes) : false;
+      unset($bytes, $matches);
+      $mime = is_array($info) ? (string)($info['mime'] ?? '') : '';
+      if (!in_array($mime, ['image/png','image/jpeg','image/webp'], true)) return ['ok'=>false,'error'=>'image_edit: source is not a supported raster image.'];
+      $dataUrl = 'data:' . $mime . ';base64,' . substr($dataUrl, strpos($dataUrl, ',') + 1);
+      $payload['images'][] = ['image_url'=>$dataUrl];
+    }
+  }
+  if ($official && llc_openai_image_model_modern($model)) $payload['safety_identifier'] = hash('sha256', 'PrivateWebChat:' . $uid);
+  $url = $base . ($editing ? '/images/edits' : '/images/generations');
 
   $hdrs = [
     'Content-Type: application/json',
     'Authorization: Bearer ' . $key,
   ];
 
-  $sendStatus('Calling images API…');
+  $sendStatus(($editing ? 'Calling OpenAI image editing model: ' : 'Calling OpenAI image model: ') . $model);
+  $body = json_encode($payload, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+  if ($body === false) return ['ok'=>false,'error'=>'Images API: could not encode request'];
+  @set_time_limit(0);
 
   $ch = curl_init($url);
   curl_setopt_array($ch, [
     CURLOPT_POST => true,
     CURLOPT_HTTPHEADER => $hdrs,
-    CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES),
+    CURLOPT_POSTFIELDS => $body,
     CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_TIMEOUT => 120,
+    CURLOPT_TIMEOUT => 300,
     CURLOPT_CONNECTTIMEOUT => 20,
   ]);
   $raw = curl_exec($ch);
@@ -5532,7 +5990,7 @@ function llc_tool_image_generate(PDO $db, string $uid, array $u, array $args, ca
     if ($itemB64 !== '') {
       $decoded = base64_decode($itemB64, true);
       if ($decoded !== false) $bytes = $decoded;
-    } elseif (is_array($item) && isset($item['url']) && is_string($item['url']) && $item['url'] !== '') {
+    } elseif (!$official && is_array($item) && isset($item['url']) && is_string($item['url']) && in_array(strtolower((string)parse_url($item['url'], PHP_URL_SCHEME)), ['http','https'], true)) {
       // Fallback: download the URL
       $dl = curl_init($item['url']);
       curl_setopt_array($dl, [
@@ -5550,8 +6008,13 @@ function llc_tool_image_generate(PDO $db, string $uid, array $u, array $args, ca
     }
 
     if ($bytes === '') continue;
+    $info = @getimagesizefromstring($bytes);
+    $mime = is_array($info) ? (string)($info['mime'] ?? '') : '';
+    $formats = ['image/png'=>'png','image/jpeg'=>'jpg','image/webp'=>'webp','image/gif'=>'gif'];
+    if (!isset($formats[$mime])) continue;
+    $ext = $formats[$mime];
 
-    $name = 'generated-' . gmdate('Ymd-His') . '-' . $i . '.' . $ext;
+    $name = ($editing ? 'edited-openai-' : 'generated-') . gmdate('Ymd-His') . '-' . $i . '.' . $ext;
 
     $sendStatus('Saving image…');
     $file = llc_store_generated_file($db, $uid, $bytes, $name, $mime);
@@ -5566,7 +6029,8 @@ function llc_tool_image_generate(PDO $db, string $uid, array $u, array $args, ca
       'url' => $file['url'],
       'file_id' => $file['file_id'],
       'generated' => true,
-      'model' => $model
+      'model' => $model,
+      'provider' => 'openai'
     ];
     llc_sse_send(['type'=>'attachment','attachment'=>$att]);
 
@@ -5579,6 +6043,8 @@ function llc_tool_image_generate(PDO $db, string $uid, array $u, array $args, ca
 
   return [
     'ok' => true,
+    'provider' => 'openai',
+    'mode' => $editing ? 'edit' : 'generate',
     'model' => $model,
     'count' => count($out),
     'attachments' => array_map(function($a){
@@ -5590,7 +6056,7 @@ function llc_tool_image_generate(PDO $db, string $uid, array $u, array $args, ca
         'url' => $a['url']
       ];
     }, $out),
-    'note' => 'Image(s) attached to the assistant message.'
+    'note' => ($editing ? 'Edited image(s)' : 'Image(s)') . ' attached to the assistant message.'
   ];
 }
 
@@ -6306,6 +6772,11 @@ function llc_tool_call_activity_summary(array $toolCall, ?array $customTool = nu
     $url = trim((string)($args['url'] ?? ''));
     $host = $url !== '' ? (string)(parse_url($url, PHP_URL_HOST) ?? '') : '';
     return $host !== '' ? 'Read ' . $host : ($url !== '' ? 'Read ' . llc_status_clip($url, 180) : 'Read a web page');
+  }
+  if ($name === 'video_resume') return 'Retrieve existing OpenRouter video job';
+  if ($name === 'video_generate' || $name === 'video_from_image') {
+    $prompt = llc_status_clip((string)($args['prompt'] ?? ''), 220);
+    return $name==='video_from_image' ? ($prompt!==''?'Animate image(s): “'.$prompt.'”':'Animate image(s)') : ($prompt !== '' ? 'Generate a video from “' . $prompt . '”' : 'Generate a video');
   }
   if ($name === 'image_generate') {
     $prompt = llc_status_clip((string)($args['prompt'] ?? ''), 220);
@@ -7834,6 +8305,7 @@ $sendStatus = function(string $message, string $phase = '', string $detail = '',
       $autocorrect = array_key_exists('autocorrect', $args) ? (bool)$args['autocorrect'] : null;
 
       $label = ($type === 'news') ? 'Searching the news…' : 'Searching the web…';
+      $label .= ' · ' . llc_effective_search_provider($db, $u);
 
 
       $sendStatus($label, '', $q, 'Query');
@@ -7846,6 +8318,7 @@ $sendStatus = function(string $message, string $phase = '', string $detail = '',
         ? count(is_array($res['news'] ?? null) ? $res['news'] : [])
         : count(is_array($res['organic'] ?? null) ? $res['organic'] : []);
       $doneLabel = ($type === 'news') ? 'News search complete' : 'Web search complete';
+      $doneLabel .= ' · ' . (string)($res['provider'] ?? llc_effective_search_provider($db, $u));
       if ($resultCount > 0) $doneLabel .= ' · ' . $resultCount . ' result' . ($resultCount === 1 ? '' : 's');
       $sendStatus($doneLabel, 'done', $q, 'Query');
       return [
@@ -8434,6 +8907,19 @@ $sendStatus = function(string $message, string $phase = '', string $detail = '',
       return ['role'=>'tool','tool_call_id'=>$id,'content'=>json_encode($res, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE)];
     }
 
+    if ($name === 'video_resume') {
+      $res=llc_or_video_run($db,$uid,$u,$args,$sendStatus,'t2v',[],true);
+      $sendStatus(!empty($res['ok'])?'Video retrieved':'Video retrieval failed: '.($res['error']??'unknown error'),!empty($res['ok'])?'done':'error');
+      return ['role'=>'tool','tool_call_id'=>$id,'content'=>json_encode($res,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE)];
+    }
+    if ($name === 'video_generate' || $name === 'video_from_image') {
+      $prompt=trim((string)($args['prompt']??''));
+      $sendStatus('Generating video…','',$prompt,'Prompt');
+      $res=llc_tool_video_generate($db,$uid,$u,$args,$sendStatus,$name==='video_from_image'?'i2v':'t2v',!empty($chatMessages)?$chatMessages:$contextMessages);
+      $sendStatus(!empty($res['ok'])?'Video generated':(!empty($res['cancelled'])?'Video generation cancelled':'Video failed: '.($res['error']??'unknown error')),(!empty($res['ok'])||!empty($res['cancelled']))?'done':'error',$prompt,'Prompt');
+      return ['role'=>'tool','tool_call_id'=>$id,'content'=>json_encode($res,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE)];
+    }
+
     if ($name === 'image_generate') {
       $prompt = (string)($args['prompt'] ?? '');
       if (trim($prompt) === '') throw new RuntimeException('image_generate: missing prompt');
@@ -8472,6 +8958,10 @@ $sendStatus = function(string $message, string $phase = '', string $detail = '',
       // Prefer the raw chat messages: they still contain attachment metadata.
       // Fall back to the OpenAI-compatible context only for legacy/internal calls.
       $imageEditContext = !empty($chatMessages) ? $chatMessages : $contextMessages;
+      if (llc_image_edit_provider($db, $u) === 'sdcpp') {
+        $ctxText = llc_last_user_text_from_messages($contextMessages);
+        if ($ctxText !== '') $args['__llc_context_text'] = $ctxText;
+      }
       $res = llc_tool_image_edit($db, $uid, $u, $args, $imageEditContext, $sendStatus);
       if (!empty($res['ok'])) $sendStatus('Image edited', 'done', $prompt, 'Prompt');
       elseif (!empty($res['cancelled'])) $sendStatus('Image edit cancelled', 'done', $prompt, 'Prompt');
@@ -8648,10 +9138,11 @@ function llc_bootstrap(): void {
   // Search settings (may be inherited from shared global settings)
   $inherit_global_search = llc_inherit_global_search($db, $u) ? 1 : 0;
 
-  $search_provider = llc_search_cfg_get($db, $u, 'search_provider') ?? 'serper';
+  $search_provider = llc_effective_search_provider($db, $u);
   $serper_api_key = llc_search_cfg_get($db, $u, 'serper_api_key') ?? '';
   $brave_api_key = llc_search_cfg_get($db, $u, 'brave_api_key') ?? '';
   $exa_api_key = llc_search_cfg_get($db, $u, 'exa_api_key') ?? '';
+  $firecrawl_api_key = llc_search_cfg_get($db, $u, 'firecrawl_api_key') ?? '';
   $search_custom_url = llc_search_cfg_get($db, $u, 'search_custom_url') ?? '';
   $search_custom_news_url = llc_search_cfg_get($db, $u, 'search_custom_news_url') ?? '';
   $search_custom_allow_private = llc_search_cfg_get($db, $u, 'search_custom_allow_private');
@@ -8670,6 +9161,7 @@ function llc_bootstrap(): void {
     if (trim($serper_api_key) !== '') $serper_api_key = '********';
     if (trim($brave_api_key) !== '') $brave_api_key = '********';
     if (trim($exa_api_key) !== '') $exa_api_key = '********';
+    if (trim($firecrawl_api_key) !== '') $firecrawl_api_key = '********';
     if (trim($search_custom_api_key) !== '') $search_custom_api_key = '********';
     if (trim($searchngx_api_key) !== '') $searchngx_api_key = '********';
   }
@@ -8680,10 +9172,30 @@ function llc_bootstrap(): void {
   $image_provider = llc_image_cfg_get($db, $u, 'image_provider') ?? 'openai';
   $image_base_url = llc_image_cfg_get($db, $u, 'image_base_url') ?? 'https://api.openai.com/v1';
   $image_api_key = llc_image_cfg_get($db, $u, 'image_api_key') ?? '';
-  $image_model = llc_image_cfg_get($db, $u, 'image_model') ?? 'gpt-image-2';
+  $image_model = llc_image_cfg_get($db, $u, 'image_model') ?? 'gpt-image-2.6-sunburst';
   $image_openrouter_base_url = llc_image_cfg_get($db, $u, 'image_openrouter_base_url') ?? 'https://openrouter.ai/api/v1';
   $image_openrouter_api_key = llc_image_cfg_get($db, $u, 'image_openrouter_api_key') ?? '';
   $image_openrouter_model = llc_image_cfg_get($db, $u, 'image_openrouter_model') ?? 'google/gemini-3-pro-image-preview';
+  $image_edit_provider = llc_image_edit_provider($db, $u);
+  $image_edit_openrouter_model = llc_image_edit_openrouter_model($db, $u);
+  $image_edit_openai_model = llc_image_edit_openai_model($db, $u);
+  $image_edit_sdcpp_base_url = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_base_url') ?? '';
+  $image_edit_sdcpp_api_key = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_api_key') ?? '';
+  $image_edit_sdcpp_model = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_model') ?? 'sd-cpp-local';
+  $image_edit_sdcpp_negative_prompt = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_negative_prompt') ?? '';
+  $image_edit_sdcpp_width = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_width') ?? '512';
+  $image_edit_sdcpp_height = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_height') ?? '512';
+  $image_edit_sdcpp_batch = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_batch') ?? '1';
+  $image_edit_sdcpp_seed = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_seed') ?? '-1';
+  $image_edit_sdcpp_steps = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_steps') ?? '20';
+  $image_edit_sdcpp_cfg_scale = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_cfg_scale') ?? '7';
+  $image_edit_sdcpp_guidance = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_guidance') ?? '3.5';
+  $image_edit_sdcpp_sampling_method = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_sampling_method') ?? '';
+  $image_edit_sdcpp_scheduler = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_scheduler') ?? '';
+  $image_edit_sdcpp_flow_shift = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_flow_shift') ?? '';
+  $image_edit_sdcpp_extra_args = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_extra_args') ?? '';
+  $image_edit_sdcpp_timeout_sec = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_timeout_sec') ?? '900';
+  $image_edit_sdcpp_auto_vae_tiling_768 = llc_image_cfg_get($db, $u, 'image_edit_sdcpp_auto_vae_tiling_768') ?? '1';
   $image_sdcpp_base_url = llc_image_cfg_get($db, $u, 'image_sdcpp_base_url') ?? 'http://127.0.0.1:1234/v1';
   $image_sdcpp_api_key = llc_image_cfg_get($db, $u, 'image_sdcpp_api_key') ?? '';
   $image_sdcpp_model = llc_image_cfg_get($db, $u, 'image_sdcpp_model') ?? 'flux-2-klein-base-4b-Q8_0.gguf';
@@ -8706,6 +9218,8 @@ function llc_bootstrap(): void {
   // Per-user UI toggles (even when Image is inherited globally)
   $image_auto_enable = llc_get_setting($db, $uid, 'image_auto_enable');
   if ($image_auto_enable === null || $image_auto_enable === '') $image_auto_enable = '0';
+  $video_auto_enable = llc_get_setting($db, $uid, 'video_auto_enable');
+  if ($video_auto_enable === null || $video_auto_enable === '') $video_auto_enable = '0';
 
   $vision_auto_attach_last_image = llc_get_setting($db, $uid, 'vision_auto_attach_last_image');
   if ($vision_auto_attach_last_image === null || $vision_auto_attach_last_image === '') $vision_auto_attach_last_image = '1';
@@ -8765,6 +9279,7 @@ function llc_bootstrap(): void {
     if (trim($image_api_key) !== '') $image_api_key = '********';
     if (trim($image_openrouter_api_key) !== '') $image_openrouter_api_key = '********';
     if (trim($image_sdcpp_api_key) !== '') $image_sdcpp_api_key = '********';
+    if (trim($image_edit_sdcpp_api_key) !== '') $image_edit_sdcpp_api_key = '********';
   }
 
   // Voice settings (may be inherited from shared global settings)
@@ -8829,6 +9344,12 @@ function llc_bootstrap(): void {
     $tmp = json_decode($models_cache_json, true);
     if (is_array($tmp)) $models_cache = $tmp;
   }
+  // Never display stale OAuth models for disabled/deleted/inaccessible or revoked connections.
+  $cgptActive=[];
+  foreach ($connections as $c) if (llc_cgpt_is($c) && (int)$c['enabled']===1 && empty($c['reconnect_required'])) $cgptActive[(string)$c['id']]=true;
+  $models_cache=array_values(array_filter($models_cache,static function($m) use ($cgptActive) {
+    return is_array($m) && (!str_starts_with((string)($m['connection_id']??''),'chatgpt_') || isset($cgptActive[(string)$m['connection_id']]));
+  }));
   // Never surface cached models from personal ChatGPT connections after an
   // administrator disables the feature, including before a manual refresh.
   if (!llc_cgpt_enabled()) {
@@ -8838,6 +9359,10 @@ function llc_bootstrap(): void {
     }));
   }
   $models_cache_at = llc_get_setting($db, $uid, 'models_cache_at') ?? '';
+  if (llc_cgpt_debug_on()) {
+    llc_cgpt_debug_inventory($db,$u,$connections,'bootstrap');
+    llc_cgpt_debug('bootstrap_cache',['cache_at'=>(int)$models_cache_at,'chatgpt_models'=>llc_cgpt_debug_model_counts($models_cache),'selected_connection'=>llc_cgpt_debug_id((string)$selected_conn)]);
+  }
   $model_capability_overrides = llc_model_capability_overrides($db, $uid);
   $rag_cfg = llc_rag_config($db);
   $rag_default_mode = llc_rag_default_mode($db, $uid);
@@ -8912,6 +9437,7 @@ function llc_bootstrap(): void {
     'serper_api_key'=>(string)$serper_api_key,
     'brave_api_key'=>(string)$brave_api_key,
     'exa_api_key'=>(string)$exa_api_key,
+    'firecrawl_api_key'=>(string)$firecrawl_api_key,
     'search_custom_url'=>(string)$search_custom_url,
     'search_custom_news_url'=>(string)$search_custom_news_url,
     'search_custom_allow_private'=>(int)$search_custom_allow_private,
@@ -8929,6 +9455,26 @@ function llc_bootstrap(): void {
     'image_openrouter_base_url'=>(string)$image_openrouter_base_url,
     'image_openrouter_api_key'=>(string)$image_openrouter_api_key,
     'image_openrouter_model'=>(string)$image_openrouter_model,
+    'image_edit_provider'=>$image_edit_provider,
+    'image_edit_openrouter_model'=>$image_edit_openrouter_model,
+    'image_edit_openai_model'=>$image_edit_openai_model,
+    'image_edit_sdcpp_base_url'=>(string)$image_edit_sdcpp_base_url,
+    'image_edit_sdcpp_api_key'=>(string)$image_edit_sdcpp_api_key,
+    'image_edit_sdcpp_model'=>(string)$image_edit_sdcpp_model,
+    'image_edit_sdcpp_negative_prompt'=>(string)$image_edit_sdcpp_negative_prompt,
+    'image_edit_sdcpp_width'=>(int)$image_edit_sdcpp_width,
+    'image_edit_sdcpp_height'=>(int)$image_edit_sdcpp_height,
+    'image_edit_sdcpp_batch'=>(int)$image_edit_sdcpp_batch,
+    'image_edit_sdcpp_seed'=>(int)$image_edit_sdcpp_seed,
+    'image_edit_sdcpp_steps'=>(int)$image_edit_sdcpp_steps,
+    'image_edit_sdcpp_cfg_scale'=>(float)$image_edit_sdcpp_cfg_scale,
+    'image_edit_sdcpp_guidance'=>(float)$image_edit_sdcpp_guidance,
+    'image_edit_sdcpp_sampling_method'=>(string)$image_edit_sdcpp_sampling_method,
+    'image_edit_sdcpp_scheduler'=>(string)$image_edit_sdcpp_scheduler,
+    'image_edit_sdcpp_flow_shift'=>(string)$image_edit_sdcpp_flow_shift,
+    'image_edit_sdcpp_extra_args'=>(string)$image_edit_sdcpp_extra_args,
+    'image_edit_sdcpp_timeout_sec'=>(int)$image_edit_sdcpp_timeout_sec,
+    'image_edit_sdcpp_auto_vae_tiling_768'=>(int)$image_edit_sdcpp_auto_vae_tiling_768,
     'image_sdcpp_base_url'=>(string)$image_sdcpp_base_url,
     'image_sdcpp_api_key'=>(string)$image_sdcpp_api_key,
     'image_sdcpp_model'=>(string)$image_sdcpp_model,
@@ -8946,7 +9492,12 @@ function llc_bootstrap(): void {
     'image_sdcpp_extra_args'=>(string)$image_sdcpp_extra_args,
     'image_sdcpp_timeout_sec'=>(int)$image_sdcpp_timeout_sec,
     'image_sdcpp_auto_vae_tiling_768'=>(int)$image_sdcpp_auto_vae_tiling_768,
+    'video_comfyui_config'=>llc_video_config($db,$u),
+    'video_i2v_comfyui_config'=>llc_video_config($db,$u,'i2v'),
+    'video_openrouter_config'=>llc_or_video_public_config($db,$u,'t2v'),
+    'video_i2v_openrouter_config'=>llc_or_video_public_config($db,$u,'i2v'),
     'image_auto_enable'=>(int)$image_auto_enable,
+    'video_auto_enable'=>(int)$video_auto_enable,
     'vision_auto_attach_last_image'=>(int)$vision_auto_attach_last_image,
     'image_size'=>(string)$image_size,
     'image_quality'=>(string)$image_quality,
@@ -9052,6 +9603,7 @@ function llc_image_openai_models(): void {
     $id = trim((string)($it['id'] ?? ''));
     if ($id === '' || isset($seen[$id])) continue;
     if (!llc_openai_image_model_id_looks_capable($id)) continue;
+    if (llc_openai_image_is_official($base) && (!llc_openai_image_model_modern($id) || llc_openai_image_model_retired($id))) continue;
     $seen[$id] = true;
     $models[] = [
       'id' => $id,
@@ -9085,67 +9637,15 @@ function llc_image_openrouter_models(): void {
   $base = $cfg['base'];
   $key = $cfg['key'];
 
-  $url = $base . '/models?output_modalities=image';
-  $hdrs = [
-    'Accept: application/json',
-    'X-OpenRouter-Title: LLC',
-  ];
-  if (trim($key) !== '' && trim($key) !== '********') $hdrs[] = 'Authorization: Bearer ' . $key;
+  header('Cache-Control: no-store, private');
+  header('X-PWC-Catalog-Version: 119');
+  try {
+    $j = llc_or_catalog_load($base . '/images/models', $key, '/images/models');
+    $models = llc_or_image_parse_catalog($j);
+    if (!$models) throw new RuntimeException('OpenRouter /images/models returned ' . count($j['data']) . ' upstream models, but none passed the local capability filter.');
+    llc_json(['models'=>$models, 'count'=>count($models), 'upstream_count'=>count($j['data']), 'catalog_version'=>119]);
+  } catch (Throwable $e) { llc_json(['error'=>llc_or_catalog_redact($e->getMessage(), $key), 'catalog_version'=>119], 502); }
 
-  $ch = curl_init($url);
-  curl_setopt_array($ch, [
-    CURLOPT_HTTPGET => true,
-    CURLOPT_HTTPHEADER => $hdrs,
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_TIMEOUT => 30,
-    CURLOPT_CONNECTTIMEOUT => 10,
-  ]);
-  $raw = curl_exec($ch);
-  $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-  $err = curl_error($ch);
-  curl_close($ch);
-
-  if ($raw === false || $raw === null) {
-    llc_json(['error'=>'OpenRouter /models request failed: ' . ($err ?: 'unknown cURL error')], 502);
-  }
-  $j = json_decode((string)$raw, true);
-  if (!is_array($j)) llc_json(['error'=>'OpenRouter /models returned invalid JSON'], 502);
-  if (isset($j['error'])) {
-    $msg = is_array($j['error']) ? (string)($j['error']['message'] ?? 'error') : (string)$j['error'];
-    llc_json(['error'=>'OpenRouter /models error (HTTP ' . $code . '): ' . $msg], 502);
-  }
-  if ($code < 200 || $code >= 300) llc_json(['error'=>'OpenRouter /models HTTP ' . $code], 502);
-
-  $data = $j['data'] ?? [];
-  if (!is_array($data)) $data = [];
-
-  $models = [];
-  foreach ($data as $it) {
-    if (!is_array($it)) continue;
-    $id = trim((string)($it['id'] ?? ''));
-    if ($id === '') continue;
-
-    $outs = [];
-    if (isset($it['output_modalities']) && is_array($it['output_modalities'])) $outs = $it['output_modalities'];
-    elseif (isset($it['architecture']['output_modalities']) && is_array($it['architecture']['output_modalities'])) $outs = $it['architecture']['output_modalities'];
-    elseif (isset($it['supported_output_modalities']) && is_array($it['supported_output_modalities'])) $outs = $it['supported_output_modalities'];
-    $outsLower = array_map('strtolower', array_map('strval', $outs));
-    // The query parameter should already filter, but keep a manual guard when the upstream ignores it.
-    if (!empty($outsLower) && !in_array('image', $outsLower, true)) continue;
-
-    $name = trim((string)($it['name'] ?? $id));
-    $pricing = is_array($it['pricing'] ?? null) ? $it['pricing'] : [];
-    $models[] = [
-      'id' => $id,
-      'name' => $name !== '' ? $name : $id,
-      'context_length' => $it['context_length'] ?? null,
-      'output_modalities' => $outsLower,
-      'pricing' => $pricing,
-    ];
-  }
-
-  usort($models, function($a, $b){ return strcasecmp((string)$a['name'], (string)$b['name']); });
-  llc_json(['models'=>$models, 'count'=>count($models)]);
 }
 
 function llc_comfyui_analyze(): void {
@@ -9154,7 +9654,7 @@ function llc_comfyui_analyze(): void {
   $j = llc_read_json();
 
   $action = trim((string)($j['mode'] ?? $j['action'] ?? 'generate'));
-  if (!in_array($action, ['generate','edit'], true)) llc_json(['error'=>'Invalid ComfyUI analysis mode'], 400);
+  if (!in_array($action, ['generate','edit','video','video_i2v'], true)) llc_json(['error'=>'Invalid ComfyUI analysis mode'], 400);
 
   $workflow = $j['workflow'] ?? null;
   if (!is_array($workflow)) {
@@ -9165,8 +9665,13 @@ function llc_comfyui_analyze(): void {
   }
   if (!is_array($workflow)) llc_json(['error'=>'Workflow JSON is invalid'], 400);
 
-  $plan = (new \LLC\Media\ComfyUI\WorkflowAnalyzer())->analyze($workflow, $action);
-  $bindings = \LLC\Media\ComfyUI\BindingPlan::bindingsForAction($plan, $action);
+  if ($action === 'video' || $action === 'video_i2v') {
+    try { $plan = \LLC\Media\ComfyUI\VideoWorkflow::effectivePlan($workflow,[],$action==='video_i2v'?'i2v':'t2v'); $bindings = $plan['bindings']; }
+    catch (Throwable $e) { llc_json(['error'=>$e->getMessage()],400); }
+  } else {
+    $plan = (new \LLC\Media\ComfyUI\WorkflowAnalyzer())->analyze($workflow, $action);
+    $bindings = \LLC\Media\ComfyUI\BindingPlan::bindingsForAction($plan, $action);
+  }
   llc_json([
     'ok'=>true,
     'plan'=>$plan,
@@ -9201,7 +9706,7 @@ function llc_settings_save(): void {
   // Search settings may be inherited globally (read-only for regular users).
   if (llc_inherit_global_search($db, $u)) {
     $blocked = [
-      'search_provider','serper_api_key','brave_api_key','exa_api_key','search_custom_url','search_custom_news_url','search_custom_allow_private','search_custom_api_key',
+      'search_provider','serper_api_key','brave_api_key','exa_api_key','firecrawl_api_key','search_custom_url','search_custom_news_url','search_custom_allow_private','search_custom_api_key',
       'searchngx_url','searchngx_allow_private','searchngx_api_key','search_gl','search_hl','search_num'
     ];
     foreach ($blocked as $bk) {
@@ -9213,8 +9718,11 @@ function llc_settings_save(): void {
   // Image settings may be inherited globally (read-only for regular users).
   if (llc_inherit_global_image($db, $u)) {
     $blocked = [
+      'video_comfyui_config','video_i2v_comfyui_config','video_openrouter_config','video_i2v_openrouter_config','video_openrouter_api_key',
       'image_provider','image_base_url','image_api_key','image_model',
       'image_openrouter_base_url','image_openrouter_api_key','image_openrouter_model',
+      'image_edit_provider','image_edit_openrouter_model','image_edit_openai_model',
+      'image_edit_sdcpp_base_url','image_edit_sdcpp_api_key','image_edit_sdcpp_model','image_edit_sdcpp_negative_prompt','image_edit_sdcpp_width','image_edit_sdcpp_height','image_edit_sdcpp_batch','image_edit_sdcpp_seed','image_edit_sdcpp_steps','image_edit_sdcpp_cfg_scale','image_edit_sdcpp_guidance','image_edit_sdcpp_sampling_method','image_edit_sdcpp_scheduler','image_edit_sdcpp_flow_shift','image_edit_sdcpp_extra_args','image_edit_sdcpp_timeout_sec','image_edit_sdcpp_auto_vae_tiling_768',
       'image_sdcpp_base_url','image_sdcpp_api_key','image_sdcpp_model','image_sdcpp_negative_prompt','image_sdcpp_width','image_sdcpp_height','image_sdcpp_batch','image_sdcpp_seed','image_sdcpp_steps','image_sdcpp_cfg_scale','image_sdcpp_guidance','image_sdcpp_sampling_method','image_sdcpp_scheduler','image_sdcpp_flow_shift','image_sdcpp_extra_args','image_sdcpp_timeout_sec','image_sdcpp_auto_vae_tiling_768',
       'image_size','image_quality','image_background','image_output_format',
       'image_comfyui_url','image_comfyui_workflow_json','image_comfyui_bindings_json','image_comfyui_seed','image_comfyui_steps','image_comfyui_guidance',
@@ -9507,7 +10015,7 @@ function llc_settings_save(): void {
   }
 
   if (array_key_exists('search_provider', $j)) {
-    $setSearchCfg('search_provider', (string)($j['search_provider'] ?? 'serper'));
+    $setSearchCfg('search_provider', llc_normalize_search_provider($j['search_provider']));
   }
   if (array_key_exists('serper_api_key', $j)) {
     $setSearchCfg('serper_api_key', (string)($j['serper_api_key'] ?? ''));
@@ -9517,6 +10025,9 @@ function llc_settings_save(): void {
   }
   if (array_key_exists('exa_api_key', $j)) {
     $setSearchCfg('exa_api_key', (string)($j['exa_api_key'] ?? ''));
+  }
+  if (array_key_exists('firecrawl_api_key', $j)) {
+    $setSearchCfg('firecrawl_api_key', trim((string)($j['firecrawl_api_key'] ?? '')));
   }
   if (array_key_exists('search_custom_url', $j)) {
     $setSearchCfg('search_custom_url', (string)($j['search_custom_url'] ?? ''));
@@ -9557,7 +10068,88 @@ function llc_settings_save(): void {
     $setSearchCfg('search_num', (string)$v);
   }
 
+  // Video settings inherit the same shared-media scope as Image.
+  $savedVideoConfigs=[];
+  // Credentials are shared by both video modes. A mode/profile save must never
+  // overwrite the shared key, even if an old browser submits a stale api_key.
+  if (array_key_exists('video_openrouter_api_key',$j)) {
+    try {
+      if (!is_string($j['video_openrouter_api_key'])) throw new RuntimeException('Invalid OpenRouter video API key.');
+      $v=llc_or_video_normalize(['api_key'=>$j['video_openrouter_api_key']])['api_key'];
+      $setImageCfg('video_openrouter_api_key',$v);
+    } catch (Throwable $e) { llc_json(['error'=>$e->getMessage()],400); }
+  }
+  foreach (['video_openrouter_config'=>'t2v','video_i2v_openrouter_config'=>'i2v'] as $key=>$mode) if (array_key_exists($key,$j)) {
+    try {
+      if (!is_array($j[$key])) throw new RuntimeException('Invalid OpenRouter video settings.');
+      $raw=$j[$key];
+      // Preserve old credentials until migrated; no mode-specific key writes.
+      $previous=llc_or_video_raw_config($db,$u,$mode);
+      $raw['api_key']=$previous['api_key'];
+      if(!array_key_exists('sdcpp',$raw)) $raw['sdcpp']=$previous['sdcpp'];
+      elseif(!is_array($raw['sdcpp'])) throw new RuntimeException('Invalid SD.cpp video settings.');
+      elseif(!array_key_exists('api_key',$raw['sdcpp'])||$raw['sdcpp']['api_key']==='********') $raw['sdcpp']['api_key']=$previous['sdcpp']['api_key'];
+      $v=llc_or_video_normalize($raw);
+      $setImageCfg($key,json_encode($v,JSON_THROW_ON_ERROR));
+      $savedVideoConfigs[$key]=llc_or_video_public_config($db,$u,$mode);
+    } catch (Throwable $e) { llc_json(['error'=>$e->getMessage()],400); }
+  }
+  if (array_key_exists('video_openrouter_api_key',$j)) {
+    foreach (['t2v','i2v'] as $mode) $savedVideoConfigs[llc_or_video_key_name($mode)]=llc_or_video_public_config($db,$u,$mode);
+  }
+  foreach (['video_comfyui_config'=>'t2v','video_i2v_comfyui_config'=>'i2v'] as $key=>$mode) if (array_key_exists($key,$j)) {
+    try {
+      if (!is_array($j[$key])) throw new RuntimeException('Invalid video settings');
+      $videoCfg=\LLC\Media\ComfyUI\VideoWorkflow::validateConfig($j[$key],$mode);
+      $encoded=json_encode($videoCfg, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR);
+      if (strlen($encoded)>2000000) throw new RuntimeException('Video profiles exceed 2 MB');
+      $setImageCfg($key,$encoded);$savedVideoConfigs[$key]=$videoCfg;
+    } catch (Throwable $e) { llc_json(['error'=>$e->getMessage()],400); }
+  }
   // Image settings
+  if (array_key_exists('image_edit_provider', $j)) {
+    $v = (string)$j['image_edit_provider'];
+    if (!in_array($v, ['comfyui','openrouter','openai','sdcpp'], true)) llc_json(['error'=>'Invalid image editing provider'], 400);
+    $setImageCfg('image_edit_provider', $v);
+  }
+  if (array_key_exists('image_edit_sdcpp_base_url', $j)) {
+    $v = trim((string)$j['image_edit_sdcpp_base_url']);
+    if ($v !== '' && (!filter_var($v, FILTER_VALIDATE_URL) || !in_array(strtolower((string)parse_url($v, PHP_URL_SCHEME)), ['http','https'], true) || parse_url($v, PHP_URL_QUERY) !== null || parse_url($v, PHP_URL_FRAGMENT) !== null)) llc_json(['error'=>'Invalid stable-diffusion.cpp edit Base URL'],400);
+    $setImageCfg('image_edit_sdcpp_base_url', $v === '' ? '' : llc_sdcpp_normalize_base_url($v));
+  }
+  if (array_key_exists('image_edit_sdcpp_api_key', $j) && (string)$j['image_edit_sdcpp_api_key'] !== '********') $setImageCfg('image_edit_sdcpp_api_key', (string)$j['image_edit_sdcpp_api_key']);
+  if (array_key_exists('image_edit_sdcpp_model', $j)) {
+    $v = (string)($j['image_edit_sdcpp_model'] ?? 'sd-cpp-local');
+    if ($v === '') $v = 'sd-cpp-local';
+    $setImageCfg('image_edit_sdcpp_model', $v);
+  }
+  if (array_key_exists('image_edit_sdcpp_negative_prompt', $j)) $setImageCfg('image_edit_sdcpp_negative_prompt', (string)($j['image_edit_sdcpp_negative_prompt'] ?? ''));
+  if (array_key_exists('image_edit_sdcpp_width', $j)) { $v=(int)($j['image_edit_sdcpp_width'] ?? 512); if($v<64)$v=64; if($v>4096)$v=4096; $setImageCfg('image_edit_sdcpp_width',(string)$v); }
+  if (array_key_exists('image_edit_sdcpp_height', $j)) { $v=(int)($j['image_edit_sdcpp_height'] ?? 512); if($v<64)$v=64; if($v>4096)$v=4096; $setImageCfg('image_edit_sdcpp_height',(string)$v); }
+  if (array_key_exists('image_edit_sdcpp_batch', $j)) { $v=(int)($j['image_edit_sdcpp_batch'] ?? 1); if($v<1)$v=1; if($v>16)$v=16; $setImageCfg('image_edit_sdcpp_batch',(string)$v); }
+  if (array_key_exists('image_edit_sdcpp_seed', $j)) $setImageCfg('image_edit_sdcpp_seed', (string)((int)($j['image_edit_sdcpp_seed'] ?? -1)));
+  if (array_key_exists('image_edit_sdcpp_steps', $j)) { $v=(int)($j['image_edit_sdcpp_steps'] ?? 20); if($v<1)$v=1; if($v>250)$v=250; $setImageCfg('image_edit_sdcpp_steps',(string)$v); }
+  if (array_key_exists('image_edit_sdcpp_cfg_scale', $j)) { $v=(float)($j['image_edit_sdcpp_cfg_scale'] ?? 7); if(!is_finite($v))$v=7; $setImageCfg('image_edit_sdcpp_cfg_scale',(string)$v); }
+  if (array_key_exists('image_edit_sdcpp_guidance', $j)) { $v=(float)($j['image_edit_sdcpp_guidance'] ?? 3.5); if(!is_finite($v))$v=3.5; $setImageCfg('image_edit_sdcpp_guidance',(string)$v); }
+  if (array_key_exists('image_edit_sdcpp_sampling_method', $j)) $setImageCfg('image_edit_sdcpp_sampling_method', (string)($j['image_edit_sdcpp_sampling_method'] ?? ''));
+  if (array_key_exists('image_edit_sdcpp_scheduler', $j)) $setImageCfg('image_edit_sdcpp_scheduler', (string)($j['image_edit_sdcpp_scheduler'] ?? ''));
+  if (array_key_exists('image_edit_sdcpp_flow_shift', $j)) $setImageCfg('image_edit_sdcpp_flow_shift', (string)($j['image_edit_sdcpp_flow_shift'] ?? ''));
+  if (array_key_exists('image_edit_sdcpp_extra_args', $j)) {
+    $v = trim((string)$j['image_edit_sdcpp_extra_args']);
+    $setImageCfg('image_edit_sdcpp_extra_args', $v);
+  }
+  if (array_key_exists('image_edit_sdcpp_timeout_sec', $j)) $setImageCfg('image_edit_sdcpp_timeout_sec', (string)max(30,min(3600,(int)$j['image_edit_sdcpp_timeout_sec'])));
+  if (array_key_exists('image_edit_sdcpp_auto_vae_tiling_768', $j)) $setImageCfg('image_edit_sdcpp_auto_vae_tiling_768', !empty($j['image_edit_sdcpp_auto_vae_tiling_768']) ? '1' : '0');
+  if (array_key_exists('image_edit_openai_model', $j)) {
+    $v = trim((string)$j['image_edit_openai_model']);
+    if ($v === '') llc_json(['error'=>'Missing OpenAI editing model'], 400);
+    $setImageCfg('image_edit_openai_model', $v);
+  }
+  if (array_key_exists('image_edit_openrouter_model', $j)) {
+    $v = trim((string)$j['image_edit_openrouter_model']);
+    if ($v === '') llc_json(['error'=>'Missing OpenRouter editing model'], 400);
+    $setImageCfg('image_edit_openrouter_model', $v);
+  }
   if (array_key_exists('image_provider', $j)) {
     $v = (string)($j['image_provider'] ?? 'openai');
     if ($v === '') $v = 'openai';
@@ -9572,8 +10164,8 @@ function llc_settings_save(): void {
     $setImageCfg('image_api_key', (string)($j['image_api_key'] ?? ''));
   }
   if (array_key_exists('image_model', $j)) {
-    $v = (string)($j['image_model'] ?? 'gpt-image-2');
-    if ($v === '') $v = 'gpt-image-2';
+    $v = (string)($j['image_model'] ?? 'gpt-image-2.6-sunburst');
+    if ($v === '') $v = 'gpt-image-2.6-sunburst';
     $setImageCfg('image_model', $v);
   }
   if (array_key_exists('image_openrouter_base_url', $j)) {
@@ -9619,6 +10211,10 @@ function llc_settings_save(): void {
   if (array_key_exists('image_auto_enable', $j)) {
     $v = (int)$j['image_auto_enable'];
     llc_set_setting($db, $uid, 'image_auto_enable', (string)($v === 0 ? '0' : '1'));
+  }
+  if (array_key_exists('video_auto_enable', $j)) {
+    $v = (int)$j['video_auto_enable'];
+    llc_set_setting($db, $uid, 'video_auto_enable', (string)($v === 0 ? '0' : '1'));
   }
   if (array_key_exists('vision_auto_attach_last_image', $j)) {
     $v = (int)$j['vision_auto_attach_last_image'];
@@ -9814,7 +10410,7 @@ function llc_settings_save(): void {
 
 
 
-  llc_json(['ok'=>true]);
+  llc_json(['ok'=>true]+$savedVideoConfigs);
 }
 
 
@@ -9827,12 +10423,16 @@ function llc_models(): void {
   if (function_exists('llc_ensure_default_settings')) llc_ensure_default_settings($db, $uid);
 
   $payload = llc_collect_models($db, $u);
+  if (llc_cgpt_debug_on()) {
+    $previous=json_decode((string)llc_get_setting($db,$uid,'models_cache_json'),true);
+    llc_cgpt_debug('model_cache_replace',['previous'=>llc_cgpt_debug_model_counts(is_array($previous)?$previous:[]),'next'=>llc_cgpt_debug_model_counts($payload['models']),'chatgpt_errors'=>count(array_filter($payload['errors'],static fn($e)=>str_starts_with(llc_cgpt_debug_id((string)($e['connection_id']??'')),'chatgpt_')))]);
+  }
 
   // Cache models for fast bootstrap (avoid blocking UI when a provider is offline).
   llc_set_setting($db, $uid, 'models_cache_json', json_encode($payload['models'], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES));
   llc_set_setting($db, $uid, 'models_cache_at', (string)time());
 
-  llc_json(['models'=>$payload['models'], 'errors'=>$payload['errors']]);
+  llc_json(['models'=>$payload['models'], 'errors'=>$payload['errors'], 'chatgpt_status'=>$payload['chatgpt_status']]);
 }
 
 
@@ -12206,10 +12806,11 @@ function llc_cgpt_store_profile(PDO $db, string $uid, array $profile): array {
     $st->execute([$id,$uid,$label,'ChatGPT',LLC_CGPT_RESOURCE,1,'',null,'ChatGPT subscription; personal OAuth credential',$now,$now,'chatgpt']);
     if ($st->rowCount()===0) throw new RuntimeException('Connection ID collision');
     $st=$db->prepare("INSERT INTO chatgpt_credentials(connection_id,user_id,credentials_json,updated_at) VALUES (?,?,?,?)
-      ON CONFLICT(connection_id) DO UPDATE SET credentials_json=excluded.credentials_json,updated_at=excluded.updated_at
+      ON CONFLICT(connection_id) DO UPDATE SET credentials_json=excluded.credentials_json,updated_at=excluded.updated_at,reconnect_required=0
       WHERE chatgpt_credentials.user_id=excluded.user_id");
     $st->execute([$id,$uid,llc_cgpt_encrypt($profile),$now]);
     $db->commit();
+    llc_cgpt_debug('profile_stored',['connection_id'=>llc_cgpt_debug_id($id),'enabled'=>true]);
     $selected=(string)(llc_get_setting($db,$uid,'selected_connection_id')??'');
     if ($selected==='') llc_set_setting($db,$uid,'selected_connection_id',$id);
   } catch (Throwable $e) {
@@ -12312,6 +12913,7 @@ function llc_conn_list(): void {
   if (function_exists('llc_ensure_default_settings')) llc_ensure_default_settings($db, $uid);
 
   $connections = llc_connections_for_user($db, $u, true);
+  llc_cgpt_debug_inventory($db,$u,$connections,'conn_list');
 
   $selected = llc_get_setting($db, $uid, 'selected_connection_id') ?? '';
   $selectedOk = false;
@@ -12449,6 +13051,7 @@ function llc_conn_delete(): void {
 
   $st = $db->prepare("DELETE FROM connections WHERE id=? AND user_id=?");
   $st->execute([$id, $uid]);
+  if (str_starts_with(llc_cgpt_debug_id($id),'chatgpt_')) llc_cgpt_debug('connection_deleted',['connection_id'=>llc_cgpt_debug_id($id),'affected_rows'=>$st->rowCount()]);
 
   $sel = llc_get_setting($db, $uid, 'selected_connection_id') ?? '';
   if ($sel === $id) {
@@ -12488,6 +13091,7 @@ function llc_conn_set_enabled(): void {
 
     $st = $db->prepare("UPDATE connections SET enabled=?, updated_at=? WHERE id=? AND user_id=?");
     $st->execute([$enabled, $now, $id, $uid]);
+    if (str_starts_with(llc_cgpt_debug_id($id),'chatgpt_')) llc_cgpt_debug('connection_enabled_changed',['connection_id'=>llc_cgpt_debug_id($id),'enabled'=>(bool)$enabled,'affected_rows'=>$st->rowCount()]);
   }
 
   // If the selected connection gets disabled, pick another enabled one (or clear).
@@ -12750,1814 +13354,6 @@ function llc_media_audio_inline_limit_mb(PDO $db): int {
 function llc_pdf_memory_saving_enabled(PDO $db): bool {
   return llc_global_int_setting($db, 'pdf_memory_saving', 0, 0, 1) === 1;
 }
-
-// ---------- managed code workspaces ----------
-function llc_workspace_safe_id(string $id): string {
-  $id = trim($id);
-  if (!preg_match('/^ws_[a-f0-9]{16}$/', $id)) throw new RuntimeException('Invalid workspace id');
-  return $id;
-}
-
-function llc_workspace_base_dir(string $workspaceId): string {
-  return llc_workspaces_dir() . '/' . llc_workspace_safe_id($workspaceId);
-}
-
-function llc_workspace_project_dir(string $workspaceId): string {
-  return llc_workspace_base_dir($workspaceId) . '/project';
-}
-
-function llc_workspace_snapshots_dir(string $workspaceId): string {
-  return llc_workspace_base_dir($workspaceId) . '/snapshots';
-}
-
-function llc_workspace_row(PDO $db, array $u, string $workspaceId): array {
-  $workspaceId = llc_workspace_safe_id($workspaceId);
-  $st = $db->prepare('SELECT id,name,created_at,updated_at FROM workspaces WHERE id=? AND user_id=? LIMIT 1');
-  $st->execute([$workspaceId, (string)$u['id']]);
-  $row = $st->fetch(PDO::FETCH_ASSOC);
-  if (!$row) throw new RuntimeException('Workspace not found');
-  return $row;
-}
-
-function llc_workspace_clean_name(string $name): string {
-  $name = trim(preg_replace('/[\x00-\x1F\x7F]+/u', ' ', $name) ?? $name);
-  $name = preg_replace('/\s+/u', ' ', $name) ?? $name;
-  if ($name === '') $name = 'Untitled workspace';
-  if (function_exists('mb_strlen') && function_exists('mb_substr')) {
-    if (mb_strlen($name, 'UTF-8') > 120) $name = mb_substr($name, 0, 120, 'UTF-8');
-  } elseif (strlen($name) > 120) {
-    $name = substr($name, 0, 120);
-  }
-  return $name;
-}
-
-function llc_workspace_normalize_rel(string $path, bool $allowEmpty = false): string {
-  if (str_contains($path, "\0")) throw new RuntimeException('Invalid path');
-  $path = trim(str_replace('\\', '/', $path));
-  $path = preg_replace('~/+~', '/', $path) ?? $path;
-  if ($path === '' || $path === '.') {
-    if ($allowEmpty) return '';
-    throw new RuntimeException('Missing path');
-  }
-  if (str_starts_with($path, '/') || preg_match('/^[A-Za-z]:\//', $path)) throw new RuntimeException('Absolute paths are not allowed');
-  $parts = [];
-  foreach (explode('/', $path) as $part) {
-    if ($part === '' || $part === '.') continue;
-    if ($part === '..') throw new RuntimeException('Parent path segments are not allowed');
-    if (preg_match('/[<>:"|?*\x00-\x1F]/u', $part)) throw new RuntimeException('Path contains characters that are not portable across Windows, macOS and Linux');
-    if (str_ends_with($part, '.') || str_ends_with($part, ' ')) throw new RuntimeException('Path segments may not end with a dot or space');
-    $baseUpper = strtoupper((string)preg_replace('/\..*$/', '', $part));
-    if (preg_match('/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/', $baseUpper)) throw new RuntimeException('Path uses a reserved Windows filename');
-    if (strlen($part) > 255) throw new RuntimeException('Path segment is too long');
-    $parts[] = $part;
-  }
-  $rel = implode('/', $parts);
-  if ($rel === '' && !$allowEmpty) throw new RuntimeException('Missing path');
-  if (strlen($rel) > 1200) throw new RuntimeException('Path is too long');
-  return $rel;
-}
-
-function llc_workspace_path(string $workspaceId, string $rel, bool $allowEmpty = false): string {
-  $rel = llc_workspace_normalize_rel($rel, $allowEmpty);
-  $root = llc_workspace_project_dir($workspaceId);
-  return $rel === '' ? $root : ($root . '/' . $rel);
-}
-
-function llc_workspace_assert_no_symlink_path(string $workspaceId, string $rel, bool $includeLeaf = true): void {
-  $rel = llc_workspace_normalize_rel($rel, true);
-  if ($rel === '') return;
-  $cur = llc_workspace_project_dir($workspaceId);
-  $parts = explode('/', $rel);
-  $last = count($parts) - 1;
-  foreach ($parts as $i => $part) {
-    if (!$includeLeaf && $i === $last) break;
-    $cur .= '/' . $part;
-    if (is_link($cur)) throw new RuntimeException('Symbolic links are not allowed in workspaces');
-  }
-}
-
-function llc_workspace_mkdir_parent(string $workspaceId, string $rel): void {
-  llc_workspace_assert_no_symlink_path($workspaceId, $rel, false);
-  $dir = dirname(llc_workspace_path($workspaceId, $rel));
-  if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) throw new RuntimeException('Could not create parent directory');
-  llc_workspace_assert_no_symlink_path($workspaceId, dirname($rel), true);
-}
-
-function llc_workspace_remove_tree(string $path): void {
-  if ($path === '' || !file_exists($path)) return;
-  if (is_link($path) || is_file($path)) { @unlink($path); return; }
-  $items = @scandir($path);
-  if (is_array($items)) {
-    foreach ($items as $item) {
-      if ($item === '.' || $item === '..') continue;
-      llc_workspace_remove_tree($path . '/' . $item);
-    }
-  }
-  @rmdir($path);
-}
-
-function llc_workspace_touch(PDO $db, string $workspaceId): void {
-  $st = $db->prepare('UPDATE workspaces SET updated_at=? WHERE id=?');
-  $st->execute([llc_now(), $workspaceId]);
-}
-
-function llc_workspace_file_count(string $root, int $limit = 10000): int {
-  if (!is_dir($root)) return 0;
-  $count = 0;
-  $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS));
-  foreach ($it as $f) {
-    if ($f->isLink() || !$f->isFile()) continue;
-    $count++;
-    if ($count >= $limit) break;
-  }
-  return $count;
-}
-
-function llc_workspace_list_items(PDO $db, array $u): array {
-  $st = $db->prepare('SELECT id,name,created_at,updated_at FROM workspaces WHERE user_id=? ORDER BY updated_at DESC, created_at DESC');
-  $st->execute([(string)$u['id']]);
-  $items = [];
-  foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) {
-    $id = (string)$row['id'];
-    $items[] = [
-      'id'=>$id,
-      'name'=>(string)$row['name'],
-      'created_at'=>(int)$row['created_at'],
-      'updated_at'=>(int)$row['updated_at'],
-      'file_count'=>llc_workspace_file_count(llc_workspace_project_dir($id), 10000),
-    ];
-  }
-  return $items;
-}
-
-function llc_workspace_list(): void {
-  $db = llc_db();
-  $u = llc_require_user($db);
-  llc_json(['ok'=>true, 'workspaces'=>llc_workspace_list_items($db, $u)]);
-}
-
-function llc_workspace_create_record(PDO $db, array $u, string $requestedName): array {
-  $name = llc_workspace_clean_name($requestedName !== '' ? $requestedName : 'Untitled workspace');
-  $id = llc_id('ws_');
-  $base = llc_workspace_base_dir($id);
-  $project = $base . '/project';
-  $snapshots = $base . '/snapshots';
-  if (!mkdir($project, 0775, true) && !is_dir($project)) throw new RuntimeException('Could not create workspace directory');
-  if (!mkdir($snapshots, 0775, true) && !is_dir($snapshots)) {
-    llc_workspace_remove_tree($base);
-    throw new RuntimeException('Could not create workspace snapshot directory');
-  }
-  $now = llc_now();
-  try {
-    $st = $db->prepare('INSERT INTO workspaces(id,user_id,name,created_at,updated_at) VALUES(?,?,?,?,?)');
-    $st->execute([$id, (string)$u['id'], $name, $now, $now]);
-  } catch (Throwable $e) {
-    llc_workspace_remove_tree($base);
-    throw $e;
-  }
-  return ['id'=>$id,'name'=>$name,'created_at'=>$now,'updated_at'=>$now,'file_count'=>0];
-}
-
-function llc_workspace_create(): void {
-  $db = llc_db();
-  $u = llc_require_user($db);
-  $j = llc_read_json();
-  $workspace = llc_workspace_create_record($db, $u, (string)($j['name'] ?? 'Untitled workspace'));
-  llc_json(['ok'=>true, 'workspace'=>$workspace]);
-}
-
-function llc_workspace_import(): void {
-  $db = llc_db();
-  $u = llc_require_user($db);
-  if (!class_exists('ZipArchive')) llc_json(['error'=>'ZIP support is unavailable in this PHP installation (ZipArchive missing)'], 501);
-  if (!isset($_FILES['file']) || !is_array($_FILES['file'])) llc_json(['error'=>'Missing ZIP file'], 400);
-  $f = $_FILES['file'];
-  if (($f['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) llc_json(['error'=>'ZIP upload failed'], 400);
-  $tmp = (string)($f['tmp_name'] ?? '');
-  $orig = (string)($f['name'] ?? 'workspace.zip');
-  $size = (int)($f['size'] ?? 0);
-  if ($size <= 0 || !is_file($tmp)) llc_json(['error'=>'Invalid ZIP upload'], 400);
-  if ($size > llc_upload_hard_limit_bytes($db)) llc_json(['error'=>'ZIP file too large'], 413);
-  if (strtolower(pathinfo($orig, PATHINFO_EXTENSION)) !== 'zip') llc_json(['error'=>'Only ZIP archives can be imported'], 400);
-
-  $name = llc_workspace_clean_name((string)($_POST['name'] ?? pathinfo($orig, PATHINFO_FILENAME)));
-  $id = llc_id('ws_');
-  $base = llc_workspace_base_dir($id);
-  $project = $base . '/project';
-  $snapshots = $base . '/snapshots';
-  if (!mkdir($project, 0775, true) && !is_dir($project)) llc_json(['error'=>'Could not create workspace directory'], 500);
-  if (!mkdir($snapshots, 0775, true) && !is_dir($snapshots)) {
-    llc_workspace_remove_tree($base);
-    llc_json(['error'=>'Could not create workspace snapshot directory'], 500);
-  }
-
-  $zip = new ZipArchive();
-  $open = $zip->open($tmp);
-  if ($open !== true) {
-    llc_workspace_remove_tree($base);
-    llc_json(['error'=>'Could not open ZIP archive'], 400);
-  }
-
-  $maxFiles = 5000;
-  $maxBytes = 200 * 1024 * 1024;
-  $entries = [];
-  $totalBytes = 0;
-  try {
-    if ($zip->numFiles > $maxFiles) throw new RuntimeException('ZIP contains too many entries (5000 max)');
-    for ($i=0; $i<$zip->numFiles; $i++) {
-      $stat = $zip->statIndex($i);
-      if (!is_array($stat)) continue;
-      $rawName = (string)($stat['name'] ?? '');
-      if ($rawName === '') continue;
-      $isDir = str_ends_with(str_replace('\\','/',$rawName), '/');
-      $rel = llc_workspace_normalize_rel($rawName, true);
-      if ($rel === '') continue;
-      $entrySize = max(0, (int)($stat['size'] ?? 0));
-      $totalBytes += $entrySize;
-      if ($totalBytes > $maxBytes) throw new RuntimeException('ZIP expands beyond the 200 MB workspace limit');
-      $entries[] = ['index'=>$i,'name'=>$rawName,'path'=>$rel,'dir'=>$isDir,'size'=>$entrySize];
-    }
-
-    // Strip one common top-level directory, as produced by most project ZIP exports.
-    $top = null;
-    $canStrip = !empty($entries);
-    $hasNestedEntry = false;
-    foreach ($entries as $e) {
-      $parts = explode('/', (string)$e['path']);
-      if (count($parts) >= 2) $hasNestedEntry = true;
-      if ($top === null) $top = $parts[0];
-      elseif ($top !== $parts[0]) { $canStrip = false; break; }
-    }
-    $canStrip = $canStrip && $hasNestedEntry;
-    if ($canStrip && is_string($top) && $top !== '') {
-      foreach ($entries as &$e) $e['path'] = substr((string)$e['path'], strlen($top) + 1);
-      unset($e);
-    }
-
-    $written = 0;
-    $actualBytes = 0;
-    foreach ($entries as $e) {
-      $rel = llc_workspace_normalize_rel((string)$e['path'], true);
-      if ($rel === '') continue;
-      $dest = llc_workspace_path($id, $rel);
-      if (!empty($e['dir'])) {
-        if (!is_dir($dest) && !mkdir($dest, 0775, true) && !is_dir($dest)) throw new RuntimeException('Could not create directory: ' . $rel);
-        continue;
-      }
-      llc_workspace_mkdir_parent($id, $rel);
-      $in = $zip->getStream((string)$e['name']);
-      if (!is_resource($in)) throw new RuntimeException('Could not read ZIP entry: ' . $rel);
-      $out = @fopen($dest, 'wb');
-      if (!is_resource($out)) { fclose($in); throw new RuntimeException('Could not create file: ' . $rel); }
-      $copied = stream_copy_to_stream($in, $out, ($maxBytes - $actualBytes) + 1);
-      fclose($in); fclose($out);
-      if ($copied === false) throw new RuntimeException('Could not extract file: ' . $rel);
-      $actualBytes += (int)$copied;
-      if ($actualBytes > $maxBytes) throw new RuntimeException('ZIP expands beyond the 200 MB workspace limit');
-      $written++;
-    }
-    $zip->close();
-
-    $now = llc_now();
-    $st = $db->prepare('INSERT INTO workspaces(id,user_id,name,created_at,updated_at) VALUES(?,?,?,?,?)');
-    $st->execute([$id, (string)$u['id'], $name, $now, $now]);
-    llc_json(['ok'=>true, 'workspace'=>['id'=>$id,'name'=>$name,'created_at'=>$now,'updated_at'=>$now,'file_count'=>$written]]);
-  } catch (Throwable $e) {
-    try { @$zip->close(); } catch (Throwable $_) { /* already closed */ }
-    llc_workspace_remove_tree($base);
-    llc_json(['error'=>$e->getMessage()], 400);
-  }
-}
-
-function llc_workspace_rename(): void {
-  $db = llc_db();
-  $u = llc_require_user($db);
-  $j = llc_read_json();
-  $id = (string)($j['id'] ?? '');
-  llc_workspace_row($db, $u, $id);
-  $name = llc_workspace_clean_name((string)($j['name'] ?? ''));
-  $now = llc_now();
-  $st = $db->prepare('UPDATE workspaces SET name=?, updated_at=? WHERE id=? AND user_id=?');
-  $st->execute([$name, $now, $id, (string)$u['id']]);
-  llc_json(['ok'=>true, 'workspace'=>['id'=>$id,'name'=>$name,'updated_at'=>$now,'file_count'=>llc_workspace_file_count(llc_workspace_project_dir($id), 10000)]]);
-}
-
-function llc_workspace_files(): void {
-  $db = llc_db();
-  $u = llc_require_user($db);
-  $id = (string)($_GET['id'] ?? '');
-  $row = llc_workspace_row($db, $u, $id);
-  $root = llc_workspace_project_dir($id);
-  $items = [];
-  $maxEntries = 5000;
-  if (is_dir($root)) {
-    $it = new RecursiveIteratorIterator(
-      new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
-      RecursiveIteratorIterator::SELF_FIRST
-    );
-    $rootNorm = rtrim(str_replace('\\','/',$root), '/');
-    foreach ($it as $f) {
-      if ($f->isLink()) continue;
-      $abs = str_replace('\\','/',$f->getPathname());
-      $rel = str_starts_with($abs, $rootNorm . '/') ? substr($abs, strlen($rootNorm) + 1) : $f->getFilename();
-      $rel = llc_workspace_normalize_rel($rel, true);
-      if ($rel === '') continue;
-      if ($f->isDir()) {
-        $items[] = ['path'=>$rel,'type'=>'directory'];
-      } elseif ($f->isFile()) {
-        $items[] = [
-          'path'=>$rel,
-          'type'=>'file',
-          'size'=>(int)($f->getSize() ?: 0),
-          'modified_at'=>(int)($f->getMTime() ?: 0),
-        ];
-      }
-      if (count($items) >= $maxEntries) break;
-    }
-  }
-  usort($items, static function(array $a, array $b): int {
-    if (($a['type'] ?? '') !== ($b['type'] ?? '')) return ($a['type'] ?? '') === 'directory' ? -1 : 1;
-    return strnatcasecmp((string)($a['path'] ?? ''), (string)($b['path'] ?? ''));
-  });
-  llc_json([
-    'ok'=>true,
-    'workspace'=>['id'=>(string)$row['id'],'name'=>(string)$row['name']],
-    'items'=>$items,
-    'truncated'=>count($items) >= $maxEntries,
-  ]);
-}
-
-function llc_workspace_file_create(): void {
-  $db = llc_db();
-  $u = llc_require_user($db);
-  $j = llc_read_json();
-  $id = (string)($j['id'] ?? '');
-  $row = llc_workspace_row($db, $u, $id);
-  $rel = llc_workspace_normalize_rel((string)($j['path'] ?? ''));
-  llc_workspace_assert_no_symlink_path($id, $rel, true);
-  $file = llc_workspace_path($id, $rel);
-  if (file_exists($file)) throw new RuntimeException('A file or directory already exists at that path');
-  $ctx = ['id'=>$id,'name'=>(string)$row['name'],'access'=>'write','root'=>llc_workspace_project_dir($id)];
-  $meta = llc_workspace_write_file($ctx, $rel, (string)($j['content'] ?? ''));
-  llc_workspace_touch($db, $id);
-  llc_json(['ok'=>true,'path'=>$rel,'created'=>true] + $meta);
-}
-
-function llc_workspace_uploaded_files(string $field): array {
-  if (!isset($_FILES[$field]) || !is_array($_FILES[$field])) return [];
-  $src = $_FILES[$field];
-  $names = $src['name'] ?? [];
-  if (!is_array($names)) {
-    return [[
-      'name'=>(string)($src['name'] ?? ''),
-      'tmp_name'=>(string)($src['tmp_name'] ?? ''),
-      'error'=>(int)($src['error'] ?? UPLOAD_ERR_NO_FILE),
-      'size'=>(int)($src['size'] ?? 0),
-    ]];
-  }
-  $out = [];
-  foreach ($names as $i=>$name) {
-    $out[] = [
-      'name'=>(string)$name,
-      'tmp_name'=>(string)($src['tmp_name'][$i] ?? ''),
-      'error'=>(int)($src['error'][$i] ?? UPLOAD_ERR_NO_FILE),
-      'size'=>(int)($src['size'][$i] ?? 0),
-    ];
-  }
-  return $out;
-}
-
-function llc_workspace_zip_entry_is_symlink(ZipArchive $zip, int $index): bool {
-  if (!method_exists($zip, 'getExternalAttributesIndex')) return false;
-  $opsys = 0;
-  $attr = 0;
-  if (!$zip->getExternalAttributesIndex($index, $opsys, $attr)) return false;
-  // Unix file type bits live in the upper 16 bits. 0120000 denotes a symlink.
-  return (((int)$attr >> 16) & 0170000) === 0120000;
-}
-
-function llc_workspace_zip_entries(ZipArchive $zip): array {
-  $entries = [];
-  for ($i=0; $i<$zip->numFiles; $i++) {
-    $stat = $zip->statIndex($i);
-    if (!is_array($stat)) continue;
-    $rawName = (string)($stat['name'] ?? '');
-    if ($rawName === '') continue;
-    if (llc_workspace_zip_entry_is_symlink($zip, $i)) throw new RuntimeException('ZIP archives containing symbolic links are not allowed');
-    $normalizedRaw = str_replace('\\','/',$rawName);
-    $isDir = str_ends_with($normalizedRaw, '/');
-    $rel = llc_workspace_normalize_rel($normalizedRaw, true);
-    if ($rel === '') continue;
-    $entries[] = [
-      'index'=>$i,
-      'name'=>$rawName,
-      'path'=>$rel,
-      'dir'=>$isDir,
-      'size'=>max(0, (int)($stat['size'] ?? 0)),
-    ];
-  }
-
-  // Most project archives contain one wrapper directory. Strip it just as the
-  // initial workspace ZIP importer does, so adding project.zip does not create
-  // project/project-files unless the archive actually has multiple roots.
-  $top = null;
-  $canStrip = !empty($entries);
-  $hasNestedEntry = false;
-  foreach ($entries as $e) {
-    $parts = explode('/', (string)$e['path']);
-    if (count($parts) >= 2) $hasNestedEntry = true;
-    if ($top === null) $top = $parts[0];
-    elseif ($top !== $parts[0]) { $canStrip = false; break; }
-  }
-  $canStrip = $canStrip && $hasNestedEntry;
-  if ($canStrip && is_string($top) && $top !== '') {
-    foreach ($entries as &$e) $e['path'] = substr((string)$e['path'], strlen($top) + 1);
-    unset($e);
-  }
-  return $entries;
-}
-
-function llc_workspace_file_upload(): void {
-  $db = llc_db();
-  $u = llc_require_user($db);
-  $id = (string)($_POST['id'] ?? '');
-  $row = llc_workspace_row($db, $u, $id);
-  $targetDir = llc_workspace_normalize_rel((string)($_POST['target_dir'] ?? ''), true);
-  $replace = !empty($_POST['replace']);
-  $files = llc_workspace_uploaded_files('files');
-  if (!$files) llc_json(['error'=>'No files selected'], 400);
-  if (count($files) > 200) llc_json(['error'=>'Too many files selected (200 max)'], 400);
-
-  $hardLimit = llc_upload_hard_limit_bytes($db);
-  $maxEntries = 5000;
-  $maxExpandedBytes = 200 * 1024 * 1024;
-  $uploadedBytes = 0;
-  $plannedBytes = 0;
-  $archives = [];
-  $plan = [];
-  $plannedPaths = [];
-  $plannedDirs = [];
-  $archiveCount = 0;
-
-  $joinTarget = static function(string $base, string $rel): string {
-    return ltrim(($base !== '' ? $base . '/' : '') . $rel, '/');
-  };
-  $claimFile = static function(string $rel) use (&$plannedPaths, &$plannedDirs): void {
-    $key = strtolower($rel);
-    if (isset($plannedPaths[$key]) || isset($plannedDirs[$key])) throw new RuntimeException('Two selected items have the same destination: ' . $rel);
-    foreach ($plannedDirs as $dirKey=>$dirPath) {
-      if (str_starts_with($dirKey, $key . '/')) throw new RuntimeException('A file conflicts with a directory destination: ' . $dirPath);
-    }
-    $plannedPaths[$key] = $rel;
-    $parts = explode('/', $rel);
-    array_pop($parts);
-    $cur = '';
-    foreach ($parts as $part) {
-      $cur = $cur === '' ? $part : ($cur . '/' . $part);
-      $dirKey = strtolower($cur);
-      if (isset($plannedPaths[$dirKey])) throw new RuntimeException('A file conflicts with a directory destination: ' . $cur);
-      $plannedDirs[$dirKey] = $cur;
-    }
-  };
-  $claimDir = static function(string $rel) use (&$plannedPaths, &$plannedDirs): void {
-    if ($rel === '') return;
-    $parts = explode('/', $rel);
-    $cur = '';
-    foreach ($parts as $part) {
-      $cur = $cur === '' ? $part : ($cur . '/' . $part);
-      $key = strtolower($cur);
-      if (isset($plannedPaths[$key])) throw new RuntimeException('A directory conflicts with a file destination: ' . $cur);
-      $plannedDirs[$key] = $cur;
-    }
-  };
-
-  try {
-    foreach ($files as $fileIndex=>$f) {
-      if ((int)$f['error'] !== UPLOAD_ERR_OK) throw new RuntimeException('One of the uploads failed');
-      $tmp = (string)$f['tmp_name'];
-      $name = (string)$f['name'];
-      $size = (int)$f['size'];
-      if ($size < 0 || $size > $hardLimit || !is_uploaded_file($tmp)) throw new RuntimeException('Invalid or oversized uploaded file');
-      $uploadedBytes += $size;
-      if ($uploadedBytes > $maxExpandedBytes) throw new RuntimeException('Uploads exceed the 200 MB workspace limit');
-
-      $isZip = strtolower(pathinfo($name, PATHINFO_EXTENSION)) === 'zip';
-      if (!$isZip) {
-        $baseName = llc_workspace_normalize_rel(basename(str_replace('\\','/',$name)));
-        $rel = $joinTarget($targetDir, $baseName);
-        $claimFile($rel);
-        $plannedBytes += $size;
-        if ($plannedBytes > $maxExpandedBytes) throw new RuntimeException('Uploads exceed the 200 MB workspace limit');
-        $plan[] = ['kind'=>'upload','tmp'=>$tmp,'path'=>$rel,'size'=>$size];
-        continue;
-      }
-
-      if (!class_exists('ZipArchive')) throw new RuntimeException('ZIP support is unavailable in this PHP installation (ZipArchive missing)');
-      $zip = new ZipArchive();
-      $opened = $zip->open($tmp);
-      if ($opened !== true) throw new RuntimeException('Could not open ZIP archive: ' . $name);
-      $archiveIndex = count($archives);
-      $archives[] = $zip;
-      $archiveCount++;
-      $entries = llc_workspace_zip_entries($zip);
-      foreach ($entries as $entry) {
-        $entryPath = llc_workspace_normalize_rel((string)$entry['path'], true);
-        if ($entryPath === '') continue;
-        $rel = $joinTarget($targetDir, $entryPath);
-        if (!empty($entry['dir'])) {
-          $claimDir($rel);
-          $plan[] = ['kind'=>'dir','path'=>$rel];
-          continue;
-        }
-        $claimFile($rel);
-        $entrySize = max(0, (int)($entry['size'] ?? 0));
-        $plannedBytes += $entrySize;
-        if ($plannedBytes > $maxExpandedBytes) throw new RuntimeException('ZIP contents expand beyond the 200 MB workspace limit');
-        $plan[] = [
-          'kind'=>'zip',
-          'archive'=>$archiveIndex,
-          'entry_name'=>(string)$entry['name'],
-          'path'=>$rel,
-          'size'=>$entrySize,
-        ];
-      }
-      if (count($plan) > $maxEntries) throw new RuntimeException('Selected archives contain too many entries (5000 max)');
-    }
-
-    // Validate all destinations before changing the workspace.
-    foreach ($plannedDirs as $dirPath) {
-      llc_workspace_assert_no_symlink_path($id, $dirPath, true);
-      $dest = llc_workspace_path($id, $dirPath);
-      if (file_exists($dest) && !is_dir($dest)) throw new RuntimeException('Directory destination is occupied by a file: ' . $dirPath);
-    }
-    foreach ($plan as $item) {
-      if (($item['kind'] ?? '') === 'dir') continue;
-      $rel = (string)$item['path'];
-      llc_workspace_assert_no_symlink_path($id, $rel, true);
-      $dest = llc_workspace_path($id, $rel);
-      if (file_exists($dest) && !is_file($dest)) throw new RuntimeException('Upload destination is not a regular file: ' . $rel);
-      if (is_file($dest) && !$replace) throw new RuntimeException('File already exists: ' . $rel);
-    }
-
-    $written = [];
-    $actualBytes = 0;
-    $ctx = ['id'=>$id,'name'=>(string)$row['name'],'access'=>'write','root'=>llc_workspace_project_dir($id)];
-    foreach ($plan as $item) {
-      $kind = (string)($item['kind'] ?? '');
-      $rel = (string)($item['path'] ?? '');
-      if ($rel === '') continue;
-      if ($kind === 'dir') {
-        llc_workspace_assert_no_symlink_path($id, $rel, true);
-        $destDir = llc_workspace_path($id, $rel);
-        if (!is_dir($destDir) && !mkdir($destDir, 0775, true) && !is_dir($destDir)) throw new RuntimeException('Could not create directory: ' . $rel);
-        continue;
-      }
-
-      llc_workspace_mkdir_parent($id, $rel);
-      $dest = llc_workspace_path($id, $rel);
-      $snapshotId = is_file($dest) ? llc_workspace_snapshot_file($ctx, $rel) : null;
-      $tempDest = $dest . '.llc_upload_' . bin2hex(random_bytes(4));
-      $out = @fopen($tempDest, 'wb');
-      if (!is_resource($out)) throw new RuntimeException('Could not write uploaded file: ' . $rel);
-      $in = null;
-      try {
-        if ($kind === 'upload') {
-          $in = @fopen((string)$item['tmp'], 'rb');
-        } elseif ($kind === 'zip') {
-          $zip = $archives[(int)$item['archive']] ?? null;
-          if (!$zip instanceof ZipArchive) throw new RuntimeException('ZIP archive is no longer available');
-          $in = $zip->getStream((string)$item['entry_name']);
-        }
-        if (!is_resource($in)) throw new RuntimeException('Could not read uploaded content: ' . $rel);
-        $copied = stream_copy_to_stream($in, $out, ($maxExpandedBytes - $actualBytes) + 1);
-        if ($copied === false) throw new RuntimeException('Could not copy uploaded content: ' . $rel);
-        $actualBytes += (int)$copied;
-        if ($actualBytes > $maxExpandedBytes) throw new RuntimeException('Uploaded content exceeds the 200 MB workspace limit');
-      } finally {
-        if (is_resource($in)) fclose($in);
-        fclose($out);
-      }
-      if (!@rename($tempDest, $dest)) {
-        if (is_file($dest) && !@unlink($dest)) { @unlink($tempDest); throw new RuntimeException('Could not replace uploaded file: ' . $rel); }
-        if (!@rename($tempDest, $dest)) { @unlink($tempDest); throw new RuntimeException('Could not finalize uploaded file: ' . $rel); }
-      }
-      $written[] = ['path'=>$rel,'size'=>(int)(@filesize($dest) ?: 0),'snapshot_id'=>$snapshotId];
-    }
-
-    foreach ($archives as $zip) { try { $zip->close(); } catch (Throwable $_) {} }
-    llc_workspace_touch($db, $id);
-    llc_json(['ok'=>true,'files'=>$written,'count'=>count($written),'archives'=>$archiveCount]);
-  } catch (Throwable $e) {
-    foreach ($archives as $zip) { try { $zip->close(); } catch (Throwable $_) {} }
-    llc_json(['error'=>$e->getMessage()], 400);
-  }
-}
-
-
-/** Resolve one chat attachment by stable attachment id, stored file id, or exact filename. */
-function llc_workspace_resolve_chat_attachment(array $chatMessages, string $ref): array {
-  $ref = trim($ref);
-  if ($ref === '') throw new RuntimeException('workspace_import_attachment: attachment is required');
-
-  $attachments = [];
-  foreach ($chatMessages as $messageIndex=>$message) {
-    if (!is_array($message)) continue;
-    $role = (string)($message['role'] ?? '');
-    if (!in_array($role, ['user','assistant'], true)) continue;
-    $atts = $message['attachments'] ?? [];
-    if (!is_array($atts)) continue;
-    foreach ($atts as $attachmentIndex=>$attachment) {
-      if (!is_array($attachment)) continue;
-      $copy = $attachment;
-      $copy['_message_index'] = (int)$messageIndex;
-      $copy['_attachment_index'] = (int)$attachmentIndex;
-      $attachments[] = $copy;
-    }
-  }
-
-  if (!$attachments) throw new RuntimeException('No chat attachments are available to import');
-
-  $strong = [];
-  foreach ($attachments as $attachment) {
-    $id = trim((string)($attachment['id'] ?? ''));
-    $fileId = trim((string)($attachment['file_id'] ?? ''));
-    if (($id !== '' && hash_equals($id, $ref)) || ($fileId !== '' && hash_equals($fileId, $ref))) $strong[] = $attachment;
-  }
-  if (count($strong) === 1) return $strong[0];
-  if (count($strong) > 1) throw new RuntimeException('Attachment reference is ambiguous: ' . $ref);
-
-  $exact = [];
-  foreach ($attachments as $attachment) {
-    if ((string)($attachment['name'] ?? '') === $ref) $exact[] = $attachment;
-  }
-  if (count($exact) === 1) return $exact[0];
-  if (count($exact) > 1) {
-    $ids = array_values(array_filter(array_map(static fn(array $a): string => trim((string)($a['id'] ?? $a['file_id'] ?? '')), $exact)));
-    $suffix = $ids ? ' Use its attachment id instead: ' . implode(', ', array_slice($ids, 0, 8)) : '';
-    throw new RuntimeException('More than one chat attachment is named ' . $ref . '.' . $suffix);
-  }
-
-  $folded = [];
-  foreach ($attachments as $attachment) {
-    if (strcasecmp((string)($attachment['name'] ?? ''), $ref) === 0) $folded[] = $attachment;
-  }
-  if (count($folded) === 1) return $folded[0];
-
-  $available = [];
-  foreach (array_reverse($attachments) as $attachment) {
-    $name = trim((string)($attachment['name'] ?? ''));
-    $id = trim((string)($attachment['id'] ?? $attachment['file_id'] ?? ''));
-    if ($name === '') continue;
-    $label = $name . ($id !== '' ? ' [' . $id . ']' : '');
-    if (!in_array($label, $available, true)) $available[] = $label;
-    if (count($available) >= 12) break;
-  }
-  throw new RuntimeException('Chat attachment not found: ' . $ref . ($available ? '. Available: ' . implode(', ', $available) : ''));
-}
-
-/** Materialize a chat attachment into a local readable file for workspace import. */
-function llc_workspace_attachment_source(PDO $db, array $u, array $attachment): array {
-  $uid = (string)($u['id'] ?? '');
-  $name = trim((string)($attachment['name'] ?? 'attachment'));
-  if ($name === '') $name = 'attachment';
-  $cleanup = null;
-
-  $fileId = trim((string)($attachment['file_id'] ?? ''));
-  if ($fileId !== '') {
-    $row = llc_file_owned_row($db, $uid, $fileId);
-    if (!$row) throw new RuntimeException('Attached file is no longer available: ' . $name);
-    $path = llc_file_path_from_row($row);
-    if (!is_file($path)) throw new RuntimeException('Attached file is missing from storage: ' . $name);
-    $storedName = trim((string)($row['original_name'] ?? ''));
-    return ['path'=>$path, 'name'=>$storedName !== '' ? $storedName : $name, 'cleanup'=>null];
-  }
-
-  $dataUrl = (isset($attachment['data_url']) && is_string($attachment['data_url'])) ? trim((string)$attachment['data_url']) : '';
-  if ($dataUrl !== '' && preg_match('~^data:[^;,]*(?:;[^;,=]+=[^;,]*)*;base64,(.*)$~is', $dataUrl, $m)) {
-    $raw = base64_decode(preg_replace('/\s+/', '', (string)$m[1]), true);
-    if (!is_string($raw)) throw new RuntimeException('Could not decode attached data: ' . $name);
-    $tmpDir = llc_tmp_dir();
-    if (!is_dir($tmpDir) && !mkdir($tmpDir, 0775, true) && !is_dir($tmpDir)) throw new RuntimeException('Could not create temporary directory');
-    $tmp = $tmpDir . '/attachment_' . bin2hex(random_bytes(8));
-    if (file_put_contents($tmp, $raw, LOCK_EX) === false) throw new RuntimeException('Could not materialize attached data: ' . $name);
-    return ['path'=>$tmp, 'name'=>$name, 'cleanup'=>$tmp];
-  }
-
-  if (isset($attachment['text']) && is_string($attachment['text'])) {
-    $tmpDir = llc_tmp_dir();
-    if (!is_dir($tmpDir) && !mkdir($tmpDir, 0775, true) && !is_dir($tmpDir)) throw new RuntimeException('Could not create temporary directory');
-    $tmp = $tmpDir . '/attachment_' . bin2hex(random_bytes(8));
-    if (file_put_contents($tmp, (string)$attachment['text'], LOCK_EX) === false) throw new RuntimeException('Could not materialize attached text: ' . $name);
-    return ['path'=>$tmp, 'name'=>$name, 'cleanup'=>$tmp];
-  }
-
-  // Compatibility for older chats that stored only an /uploads/ URL.
-  $url = (isset($attachment['url']) && is_string($attachment['url'])) ? trim((string)$attachment['url']) : '';
-  if ($url !== '') {
-    $pathPart = parse_url($url, PHP_URL_PATH);
-    if (is_string($pathPart) && str_contains($pathPart, '/uploads/')) {
-      $candidate = llc_uploads_dir() . '/' . basename($pathPart);
-      $realBase = realpath(llc_uploads_dir());
-      $realCandidate = realpath($candidate);
-      if ($realBase !== false && $realCandidate !== false && str_starts_with(str_replace('\\','/',$realCandidate), rtrim(str_replace('\\','/',$realBase), '/') . '/') && is_file($realCandidate)) {
-        return ['path'=>$realCandidate, 'name'=>$name, 'cleanup'=>null];
-      }
-    }
-  }
-
-  throw new RuntimeException('This attachment has no importable stored data: ' . $name);
-}
-
-/** Copy one local file, or expand one ZIP, into an active writable workspace. */
-function llc_workspace_import_local_file_result(PDO $db, array $ctx, string $sourcePath, string $sourceName, array $args): array {
-  if (!is_file($sourcePath)) throw new RuntimeException('Attachment source file is missing');
-  $id = (string)($ctx['id'] ?? '');
-  if ($id === '') throw new RuntimeException('No active workspace');
-
-  $targetDir = llc_workspace_normalize_rel((string)($args['target_dir'] ?? ''), true);
-  $explicitPathRaw = trim((string)($args['path'] ?? ''));
-  $replace = !empty($args['replace']);
-  $sourceName = basename(str_replace('\\','/',$sourceName));
-  if ($sourceName === '' || $sourceName === '.' || $sourceName === '..') $sourceName = 'attachment';
-
-  $sourceSize = (int)(@filesize($sourcePath) ?: 0);
-  $hardLimit = llc_upload_hard_limit_bytes($db);
-  if ($sourceSize < 0 || $sourceSize > $hardLimit) throw new RuntimeException('Attachment exceeds the configured upload limit');
-
-  $maxEntries = 5000;
-  $maxExpandedBytes = 200 * 1024 * 1024;
-  $isZip = strtolower(pathinfo($sourceName, PATHINFO_EXTENSION)) === 'zip';
-  $written = [];
-  $actualBytes = 0;
-
-  if (!$isZip) {
-    $rel = $explicitPathRaw !== ''
-      ? llc_workspace_normalize_rel($explicitPathRaw)
-      : llc_workspace_normalize_rel(($targetDir !== '' ? $targetDir . '/' : '') . $sourceName);
-    llc_workspace_assert_no_symlink_path($id, $rel, true);
-    $dest = llc_workspace_path($id, $rel);
-    if (file_exists($dest) && !is_file($dest)) throw new RuntimeException('Import destination is not a regular file: ' . $rel);
-    if (is_file($dest) && !$replace) throw new RuntimeException('File already exists: ' . $rel . '. Retry with replace=true only if replacing it is intended.');
-
-    llc_workspace_mkdir_parent($id, $rel);
-    $snapshotId = is_file($dest) ? llc_workspace_snapshot_file($ctx, $rel) : null;
-    $tempDest = $dest . '.llc_import_' . bin2hex(random_bytes(4));
-    $in = @fopen($sourcePath, 'rb');
-    $out = @fopen($tempDest, 'wb');
-    if (!is_resource($in) || !is_resource($out)) {
-      if (is_resource($in)) fclose($in);
-      if (is_resource($out)) fclose($out);
-      @unlink($tempDest);
-      throw new RuntimeException('Could not copy attachment into workspace: ' . $rel);
-    }
-    try {
-      $copied = stream_copy_to_stream($in, $out, $maxExpandedBytes + 1);
-      if ($copied === false || $copied > $maxExpandedBytes) throw new RuntimeException('Attachment exceeds the 200 MB workspace import limit');
-    } finally {
-      fclose($in); fclose($out);
-    }
-    if (!@rename($tempDest, $dest)) {
-      if (is_file($dest) && !@unlink($dest)) { @unlink($tempDest); throw new RuntimeException('Could not replace workspace file: ' . $rel); }
-      if (!@rename($tempDest, $dest)) { @unlink($tempDest); throw new RuntimeException('Could not finalize workspace file: ' . $rel); }
-    }
-    $written[] = ['path'=>$rel,'size'=>(int)(@filesize($dest) ?: 0),'snapshot_id'=>$snapshotId];
-    llc_workspace_touch($db, $id);
-    return ['ok'=>true,'files'=>$written,'count'=>1,'archives'=>0,'source_name'=>$sourceName];
-  }
-
-  if ($explicitPathRaw !== '') throw new RuntimeException('path is only valid for a single non-ZIP attachment; use target_dir when importing a ZIP');
-  if (!class_exists('ZipArchive')) throw new RuntimeException('ZIP support is unavailable in this PHP installation (ZipArchive missing)');
-  $zip = new ZipArchive();
-  if ($zip->open($sourcePath) !== true) throw new RuntimeException('Could not open attached ZIP archive: ' . $sourceName);
-
-  try {
-    $entries = llc_workspace_zip_entries($zip);
-    if (count($entries) > $maxEntries) throw new RuntimeException('ZIP contains too many entries (5000 max)');
-    $plannedFiles = [];
-    $plannedDirs = [];
-    $plan = [];
-    $plannedBytes = 0;
-
-    $claimDir = static function(string $rel) use (&$plannedFiles, &$plannedDirs): void {
-      if ($rel === '') return;
-      $parts = explode('/', $rel);
-      $cur = '';
-      foreach ($parts as $part) {
-        $cur = $cur === '' ? $part : ($cur . '/' . $part);
-        $key = strtolower($cur);
-        if (isset($plannedFiles[$key])) throw new RuntimeException('ZIP directory conflicts with a file destination: ' . $cur);
-        $plannedDirs[$key] = $cur;
-      }
-    };
-    $claimFile = static function(string $rel) use (&$plannedFiles, &$plannedDirs): void {
-      $key = strtolower($rel);
-      if (isset($plannedFiles[$key]) || isset($plannedDirs[$key])) throw new RuntimeException('ZIP contains conflicting destinations: ' . $rel);
-      $plannedFiles[$key] = $rel;
-      $parts = explode('/', $rel);
-      array_pop($parts);
-      $cur = '';
-      foreach ($parts as $part) {
-        $cur = $cur === '' ? $part : ($cur . '/' . $part);
-        $dirKey = strtolower($cur);
-        if (isset($plannedFiles[$dirKey])) throw new RuntimeException('ZIP file conflicts with a directory destination: ' . $cur);
-        $plannedDirs[$dirKey] = $cur;
-      }
-    };
-
-    foreach ($entries as $entry) {
-      $entryPath = llc_workspace_normalize_rel((string)($entry['path'] ?? ''), true);
-      if ($entryPath === '') continue;
-      $rel = llc_workspace_normalize_rel(($targetDir !== '' ? $targetDir . '/' : '') . $entryPath, true);
-      if (!empty($entry['dir'])) {
-        $claimDir($rel);
-        $plan[] = ['kind'=>'dir','path'=>$rel];
-        continue;
-      }
-      $claimFile($rel);
-      $entrySize = max(0, (int)($entry['size'] ?? 0));
-      $plannedBytes += $entrySize;
-      if ($plannedBytes > $maxExpandedBytes) throw new RuntimeException('ZIP contents expand beyond the 200 MB workspace limit');
-      $plan[] = ['kind'=>'file','path'=>$rel,'entry_name'=>(string)$entry['name']];
-    }
-
-    foreach ($plannedDirs as $dirPath) {
-      llc_workspace_assert_no_symlink_path($id, $dirPath, true);
-      $dest = llc_workspace_path($id, $dirPath);
-      if (file_exists($dest) && !is_dir($dest)) throw new RuntimeException('Directory destination is occupied by a file: ' . $dirPath);
-    }
-    foreach ($plan as $item) {
-      if (($item['kind'] ?? '') === 'dir') continue;
-      $rel = (string)$item['path'];
-      llc_workspace_assert_no_symlink_path($id, $rel, true);
-      $dest = llc_workspace_path($id, $rel);
-      if (file_exists($dest) && !is_file($dest)) throw new RuntimeException('Import destination is not a regular file: ' . $rel);
-      if (is_file($dest) && !$replace) throw new RuntimeException('File already exists: ' . $rel . '. Retry with replace=true only if replacing it is intended.');
-    }
-
-    foreach ($plan as $item) {
-      $rel = (string)($item['path'] ?? '');
-      if ($rel === '') continue;
-      if (($item['kind'] ?? '') === 'dir') {
-        $destDir = llc_workspace_path($id, $rel);
-        if (!is_dir($destDir) && !mkdir($destDir, 0775, true) && !is_dir($destDir)) throw new RuntimeException('Could not create directory: ' . $rel);
-        continue;
-      }
-
-      llc_workspace_mkdir_parent($id, $rel);
-      $dest = llc_workspace_path($id, $rel);
-      $snapshotId = is_file($dest) ? llc_workspace_snapshot_file($ctx, $rel) : null;
-      $tempDest = $dest . '.llc_import_' . bin2hex(random_bytes(4));
-      $in = $zip->getStream((string)$item['entry_name']);
-      $out = @fopen($tempDest, 'wb');
-      if (!is_resource($in) || !is_resource($out)) {
-        if (is_resource($in)) fclose($in);
-        if (is_resource($out)) fclose($out);
-        @unlink($tempDest);
-        throw new RuntimeException('Could not extract ZIP entry: ' . $rel);
-      }
-      try {
-        $copied = stream_copy_to_stream($in, $out, ($maxExpandedBytes - $actualBytes) + 1);
-        if ($copied === false) throw new RuntimeException('Could not extract ZIP entry: ' . $rel);
-        $actualBytes += (int)$copied;
-        if ($actualBytes > $maxExpandedBytes) throw new RuntimeException('ZIP contents exceed the 200 MB workspace limit');
-      } finally {
-        fclose($in); fclose($out);
-      }
-      if (!@rename($tempDest, $dest)) {
-        if (is_file($dest) && !@unlink($dest)) { @unlink($tempDest); throw new RuntimeException('Could not replace workspace file: ' . $rel); }
-        if (!@rename($tempDest, $dest)) { @unlink($tempDest); throw new RuntimeException('Could not finalize workspace file: ' . $rel); }
-      }
-      $written[] = ['path'=>$rel,'size'=>(int)(@filesize($dest) ?: 0),'snapshot_id'=>$snapshotId];
-    }
-
-    llc_workspace_touch($db, $id);
-    return ['ok'=>true,'files'=>$written,'count'=>count($written),'archives'=>1,'source_name'=>$sourceName];
-  } finally {
-    try { $zip->close(); } catch (Throwable $_) {}
-  }
-}
-
-function llc_workspace_import_attachment_result(PDO $db, array $u, array $ctx, array $args, array $chatMessages): array {
-  $ref = trim((string)($args['attachment'] ?? ''));
-  $attachment = llc_workspace_resolve_chat_attachment($chatMessages, $ref);
-  $source = llc_workspace_attachment_source($db, $u, $attachment);
-  $cleanup = isset($source['cleanup']) && is_string($source['cleanup']) ? $source['cleanup'] : null;
-  try {
-    $res = llc_workspace_import_local_file_result($db, $ctx, (string)$source['path'], (string)$source['name'], $args);
-    $res['attachment'] = [
-      'id'=>(string)($attachment['id'] ?? ''),
-      'file_id'=>(string)($attachment['file_id'] ?? ''),
-      'name'=>(string)($attachment['name'] ?? $source['name']),
-    ];
-    return $res;
-  } finally {
-    if ($cleanup !== null && is_file($cleanup)) @unlink($cleanup);
-  }
-}
-
-function llc_download_filename_headers(string $filename): void {
-  $filename = trim(str_replace(["\r","\n"], '', $filename));
-  if ($filename === '') $filename = 'download';
-  $fallback = preg_replace('/[^A-Za-z0-9._-]+/', '_', $filename) ?: 'download';
-  header('Content-Disposition: attachment; filename="' . $fallback . '"; filename*=UTF-8\'\'' . rawurlencode($filename));
-}
-
-function llc_workspace_prune_empty_parents(string $workspaceId, string $rel): void {
-  $root = rtrim(llc_workspace_project_dir($workspaceId), '/\\');
-  $dir = dirname(llc_workspace_path($workspaceId, $rel));
-  while ($dir !== $root && str_starts_with(str_replace('\\','/',$dir) . '/', str_replace('\\','/',$root) . '/')) {
-    if (is_link($dir) || !is_dir($dir)) break;
-    $items = @scandir($dir);
-    if (!is_array($items) || count(array_diff($items, ['.','..'])) > 0) break;
-    if (!@rmdir($dir)) break;
-    $dir = dirname($dir);
-  }
-}
-
-function llc_workspace_file_delete(): void {
-  $db = llc_db();
-  $u = llc_require_user($db);
-  $j = llc_read_json();
-  $id = (string)($j['id'] ?? '');
-  $row = llc_workspace_row($db, $u, $id);
-  $rel = llc_workspace_normalize_rel((string)($j['path'] ?? ''));
-  llc_workspace_assert_no_symlink_path($id, $rel, true);
-  $file = llc_workspace_path($id, $rel);
-  if (!is_file($file)) llc_json(['error'=>'File not found'], 404);
-  $ctx = ['id'=>$id,'name'=>(string)$row['name'],'access'=>'write','root'=>llc_workspace_project_dir($id)];
-  $snapshotId = llc_workspace_snapshot_file($ctx, $rel);
-  if (!@unlink($file)) throw new RuntimeException('Could not delete file');
-  llc_workspace_prune_empty_parents($id, $rel);
-  llc_workspace_touch($db, $id);
-  llc_json(['ok'=>true,'path'=>$rel,'deleted'=>true,'snapshot_id'=>$snapshotId]);
-}
-
-function llc_workspace_file_download(): void {
-  $db = llc_db();
-  $u = llc_require_user($db);
-  $id = (string)($_GET['id'] ?? '');
-  llc_workspace_row($db, $u, $id);
-  $rel = llc_workspace_normalize_rel((string)($_GET['path'] ?? ''));
-  llc_workspace_assert_no_symlink_path($id, $rel, true);
-  $file = llc_workspace_path($id, $rel);
-  if (!is_file($file)) llc_json(['error'=>'File not found'], 404);
-  $mime = function_exists('mime_content_type') ? (string)(@mime_content_type($file) ?: '') : '';
-  header('Content-Type: ' . ($mime !== '' ? $mime : 'application/octet-stream'));
-  header('Content-Length: ' . (string)((int)(@filesize($file) ?: 0)));
-  header('Cache-Control: private, no-store');
-  llc_download_filename_headers(basename($rel));
-  readfile($file);
-  exit;
-}
-
-function llc_workspace_export(): void {
-  $db = llc_db();
-  $u = llc_require_user($db);
-  $id = (string)($_GET['id'] ?? '');
-  $row = llc_workspace_row($db, $u, $id);
-  if (!class_exists('ZipArchive')) llc_json(['error'=>'ZIP export is unavailable in this PHP installation (ZipArchive missing)'], 501);
-
-  $relRaw = trim((string)($_GET['path'] ?? ''));
-  $rel = llc_workspace_normalize_rel($relRaw, true);
-  if ($rel !== '') llc_workspace_assert_no_symlink_path($id, $rel, true);
-  $sourceRoot = llc_workspace_path($id, $rel, true);
-  if (!is_dir($sourceRoot)) {
-    if ($rel !== '' && is_file($sourceRoot)) llc_json(['error'=>'ZIP export path must be a directory'], 422);
-    llc_json(['error'=>$rel === '' ? 'Workspace directory not found' : 'Directory not found: ' . $rel], 404);
-  }
-
-  $tmpDir = llc_tmp_dir();
-  if (!is_dir($tmpDir) && !mkdir($tmpDir, 0775, true) && !is_dir($tmpDir)) throw new RuntimeException('Could not create temporary export directory');
-  $zipPath = $tmpDir . '/workspace_' . bin2hex(random_bytes(8)) . '.zip';
-  $zip = new ZipArchive();
-  if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) throw new RuntimeException('Could not create workspace ZIP');
-  $sourceRootNorm = rtrim(str_replace('\\','/',$sourceRoot), '/');
-  try {
-    $it = new RecursiveIteratorIterator(
-      new RecursiveDirectoryIterator($sourceRoot, FilesystemIterator::SKIP_DOTS),
-      RecursiveIteratorIterator::SELF_FIRST
-    );
-    foreach ($it as $f) {
-      if ($f->isLink()) continue;
-      $abs = str_replace('\\','/',$f->getPathname());
-      $entry = str_starts_with($abs, $sourceRootNorm . '/') ? substr($abs, strlen($sourceRootNorm) + 1) : $f->getFilename();
-      $entry = llc_workspace_normalize_rel($entry, true);
-      if ($entry === '') continue;
-      if ($f->isDir()) {
-        if (!$zip->addEmptyDir($entry)) throw new RuntimeException('Could not add directory to ZIP: ' . $entry);
-      } elseif ($f->isFile()) {
-        if (!$zip->addFile($f->getPathname(), $entry)) throw new RuntimeException('Could not add file to ZIP: ' . $entry);
-      }
-    }
-    if (!$zip->close()) throw new RuntimeException('Could not finalize workspace ZIP');
-  } catch (Throwable $e) {
-    try { @$zip->close(); } catch (Throwable $_) {}
-    @unlink($zipPath);
-    throw $e;
-  }
-
-  $name = $rel === ''
-    ? llc_workspace_clean_name((string)$row['name'])
-    : llc_workspace_clean_name(basename($rel));
-  header('Content-Type: application/zip');
-  header('Content-Length: ' . (string)((int)(@filesize($zipPath) ?: 0)));
-  header('Cache-Control: private, no-store');
-  llc_download_filename_headers($name . '.zip');
-  readfile($zipPath);
-  @unlink($zipPath);
-  exit;
-}
-
-function llc_workspace_delete(): void {
-  $db = llc_db();
-  $u = llc_require_user($db);
-  $j = llc_read_json();
-  $id = (string)($j['id'] ?? '');
-  llc_workspace_row($db, $u, $id);
-  $st = $db->prepare('DELETE FROM workspaces WHERE id=? AND user_id=?');
-  $st->execute([$id, (string)$u['id']]);
-  llc_workspace_remove_tree(llc_workspace_base_dir($id));
-  llc_json(['ok'=>true, 'id'=>$id]);
-}
-
-function llc_workspace_tool_create_result(PDO $db, array $u, array &$ctx, array $args): array {
-  $requested = trim((string)($args['name'] ?? ''));
-  if ($requested === '') $requested = 'Untitled workspace';
-  $workspace = llc_workspace_create_record($db, $u, $requested);
-  $access = in_array((string)($ctx['access'] ?? 'write'), ['read','write'], true) ? (string)$ctx['access'] : 'write';
-  $strategy = in_array((string)($ctx['strategy'] ?? 'efficient'), ['standard','efficient'], true) ? (string)$ctx['strategy'] : 'efficient';
-  $ctx = [
-    'id'=>(string)$workspace['id'],
-    'name'=>(string)$workspace['name'],
-    'access'=>$access,
-    'strategy'=>$strategy,
-    'root'=>llc_workspace_project_dir((string)$workspace['id']),
-  ];
-  $update = [
-    'id'=>$ctx['id'],
-    'name'=>$ctx['name'],
-    'access'=>$ctx['access'],
-    'strategy'=>$ctx['strategy'],
-    'code_workspace'=>true,
-  ];
-  llc_sse_send(['type'=>'workspace_update','workspace'=>$update]);
-  return ['ok'=>true,'workspace'=>$update,'file_count'=>0];
-}
-
-function llc_workspace_tool_list_result(PDO $db, array $u, ?array $ctx): array {
-  return [
-    'ok'=>true,
-    'active_workspace_id'=>(string)($ctx['id'] ?? ''),
-    'workspaces'=>llc_workspace_list_items($db, $u),
-  ];
-}
-
-function llc_workspace_tool_select_result(PDO $db, array $u, array &$ctx, array $args): array {
-  $requestedId = trim((string)($args['id'] ?? ''));
-  $requestedName = trim((string)($args['name'] ?? ''));
-  if ($requestedId === '' && $requestedName === '') throw new RuntimeException('workspace_select: provide an exact workspace name or id');
-
-  $items = llc_workspace_list_items($db, $u);
-  $matches = [];
-  if ($requestedId !== '') {
-    foreach ($items as $item) if ((string)($item['id'] ?? '') === $requestedId) $matches[] = $item;
-  } else {
-    foreach ($items as $item) if ((string)($item['name'] ?? '') === $requestedName) $matches[] = $item;
-    if (!$matches) {
-      foreach ($items as $item) if (strcasecmp((string)($item['name'] ?? ''), $requestedName) === 0) $matches[] = $item;
-    }
-  }
-
-  if (count($matches) !== 1) {
-    $candidates = [];
-    if ($requestedName !== '') {
-      foreach ($items as $item) {
-        $name = (string)($item['name'] ?? '');
-        if ($name !== '' && stripos($name, $requestedName) !== false) $candidates[] = $item;
-        if (count($candidates) >= 12) break;
-      }
-    }
-    if (count($matches) > 1) $candidates = $matches;
-    return [
-      'ok'=>false,
-      'error'=>count($matches) > 1 ? 'Workspace name is ambiguous' : 'Workspace not found',
-      'query'=>$requestedId !== '' ? $requestedId : $requestedName,
-      'candidates'=>$candidates,
-    ];
-  }
-
-  $selected = $matches[0];
-  $id = (string)$selected['id'];
-  $ctx = [
-    'id'=>$id,
-    'name'=>(string)$selected['name'],
-    'access'=>in_array((string)($ctx['access'] ?? 'write'), ['read','write'], true) ? (string)$ctx['access'] : 'write',
-    'strategy'=>in_array((string)($ctx['strategy'] ?? 'efficient'), ['standard','efficient'], true) ? (string)$ctx['strategy'] : 'efficient',
-    'root'=>llc_workspace_project_dir($id),
-  ];
-  $update = [
-    'id'=>$ctx['id'],
-    'name'=>$ctx['name'],
-    'access'=>$ctx['access'],
-    'strategy'=>$ctx['strategy'],
-    'code_workspace'=>true,
-  ];
-  llc_sse_send(['type'=>'workspace_update','workspace'=>$update]);
-  return ['ok'=>true,'workspace'=>$update,'file_count'=>(int)($selected['file_count'] ?? 0)];
-}
-
-function llc_workspace_tool_download_result(array $ctx, array $args): array {
-  $ctx = llc_workspace_require_context($ctx, false);
-  $id = (string)$ctx['id'];
-  $relRaw = trim((string)($args['path'] ?? ''));
-  if ($relRaw === '') {
-    if (!class_exists('ZipArchive')) throw new RuntimeException('ZIP export is unavailable in this PHP installation (ZipArchive missing)');
-    $filename = llc_workspace_clean_name((string)($ctx['name'] ?? 'workspace')) . '.zip';
-    $url = 'api.php?action=workspace_export&id=' . rawurlencode($id);
-    $attachment = [
-      'id'=>'att_' . bin2hex(random_bytes(5)),
-      'type'=>'file',
-      'name'=>$filename,
-      'mime'=>'application/zip',
-      'size'=>0,
-      'url'=>$url,
-      'generated'=>true,
-      'source'=>'workspace',
-      'workspace_id'=>$id,
-      'workspace_export'=>true,
-    ];
-    llc_sse_send(['type'=>'attachment','attachment'=>$attachment]);
-    return ['ok'=>true,'kind'=>'workspace_zip','name'=>$filename,'url'=>$url,'note'=>'Workspace ZIP download attached to the assistant message.'];
-  }
-
-  $rel = llc_workspace_normalize_rel($relRaw);
-  llc_workspace_assert_no_symlink_path($id, $rel, true);
-  $target = llc_workspace_path($id, $rel);
-
-  if (is_dir($target)) {
-    if (!class_exists('ZipArchive')) throw new RuntimeException('ZIP export is unavailable in this PHP installation (ZipArchive missing)');
-    $filename = llc_workspace_clean_name(basename($rel)) . '.zip';
-    $url = 'api.php?action=workspace_export&id=' . rawurlencode($id) . '&path=' . rawurlencode($rel);
-    $attachment = [
-      'id'=>'att_' . bin2hex(random_bytes(5)),
-      'type'=>'file',
-      'name'=>$filename,
-      'mime'=>'application/zip',
-      'size'=>0,
-      'url'=>$url,
-      'generated'=>true,
-      'source'=>'workspace',
-      'workspace_id'=>$id,
-      'workspace_path'=>$rel,
-      'workspace_export'=>true,
-      'workspace_export_scope'=>'directory',
-    ];
-    llc_sse_send(['type'=>'attachment','attachment'=>$attachment]);
-    return ['ok'=>true,'kind'=>'workspace_zip','path'=>$rel,'scope'=>'directory','name'=>$filename,'url'=>$url,'note'=>'Directory ZIP download attached to the assistant message.'];
-  }
-
-  if (!is_file($target)) throw new RuntimeException('File or directory not found: ' . $rel);
-  $mime = function_exists('mime_content_type') ? (string)(@mime_content_type($target) ?: '') : '';
-  if ($mime === '') $mime = 'application/octet-stream';
-  $url = 'api.php?action=workspace_file_download&id=' . rawurlencode($id) . '&path=' . rawurlencode($rel);
-  $attachment = [
-    'id'=>'att_' . bin2hex(random_bytes(5)),
-    'type'=>'file',
-    'name'=>basename($rel),
-    'mime'=>$mime,
-    'size'=>(int)(@filesize($target) ?: 0),
-    'url'=>$url,
-    'generated'=>true,
-    'source'=>'workspace',
-    'workspace_id'=>$id,
-    'workspace_path'=>$rel,
-  ];
-  llc_sse_send(['type'=>'attachment','attachment'=>$attachment]);
-  return ['ok'=>true,'kind'=>'file','path'=>$rel,'name'=>basename($rel),'size'=>$attachment['size'],'mime'=>$mime,'url'=>$url,'note'=>'File download attached to the assistant message.'];
-}
-
-function llc_workspace_context_from_request(PDO $db, array $u, array $j): ?array {
-  if (empty($j['webtools']['code_workspace'])) return null;
-  $w = (isset($j['workspace']) && is_array($j['workspace'])) ? $j['workspace'] : [];
-  $access = strtolower(trim((string)($w['access'] ?? $j['webtools']['workspace_access'] ?? 'write')));
-  if (!in_array($access, ['read','write'], true)) $access = 'write';
-  $strategy = strtolower(trim((string)($w['strategy'] ?? $j['webtools']['workspace_strategy'] ?? 'efficient')));
-  if (!in_array($strategy, ['standard','efficient'], true)) $strategy = 'efficient';
-  $id = trim((string)($w['id'] ?? $j['webtools']['workspace_id'] ?? ''));
-  if ($id === '') {
-    return [
-      'id'=>'',
-      'name'=>'',
-      'access'=>$access,
-      'strategy'=>$strategy,
-      'root'=>'',
-    ];
-  }
-  $row = llc_workspace_row($db, $u, $id);
-  return [
-    'id'=>(string)$row['id'],
-    'name'=>(string)$row['name'],
-    'access'=>$access,
-    'strategy'=>$strategy,
-    'root'=>llc_workspace_project_dir((string)$row['id']),
-  ];
-}
-
-function llc_workspace_require_context(?array $ctx, bool $write = false): array {
-  if (!$ctx || empty($ctx['id'])) throw new RuntimeException('No active code workspace');
-  if ($write && (($ctx['access'] ?? 'write') !== 'write')) throw new RuntimeException('Workspace is read-only for this chat');
-  return $ctx;
-}
-
-function llc_workspace_is_binary(string $path): bool {
-  $h = @fopen($path, 'rb');
-  if (!is_resource($h)) return false;
-  $sample = fread($h, 4096);
-  fclose($h);
-  return is_string($sample) && str_contains($sample, "\0");
-}
-
-function llc_workspace_glob_match(string $pattern, string $path): bool {
-  $pattern = trim(str_replace('\\','/',$pattern));
-  if ($pattern === '') return true;
-  $target = str_contains($pattern, '/') ? $path : basename($path);
-  $rx = preg_quote($pattern, '~');
-  $rx = str_replace(['\\*\\*','\\*','\\?'], ['.*','[^/]*','[^/]'], $rx);
-  return (bool)preg_match('~^' . $rx . '$~i', $target);
-}
-
-function llc_workspace_is_ignored_dir(string $name): bool {
-  return in_array(strtolower($name), ['.git','node_modules','vendor','.cache','__pycache__','.venv','venv'], true);
-}
-
-function llc_workspace_tree_result(array $ctx, array $args): array {
-  $ctx = llc_workspace_require_context($ctx, false);
-  $workspaceId = (string)$ctx['id'];
-  $rel = llc_workspace_normalize_rel((string)($args['path'] ?? ''), true);
-  $depth = max(1, min(12, (int)($args['depth'] ?? 4)));
-  $maxEntries = max(1, min(1000, (int)($args['max_entries'] ?? 300)));
-  $includeIgnored = !empty($args['include_ignored']);
-  $start = llc_workspace_path($workspaceId, $rel, true);
-  llc_workspace_assert_no_symlink_path($workspaceId, $rel, true);
-  if (!is_dir($start)) throw new RuntimeException('Directory not found: ' . ($rel ?: '.'));
-  $items = [];
-  $walk = function(string $dir, string $baseRel, int $level) use (&$walk, &$items, $depth, $maxEntries, $includeIgnored): void {
-    if ($level > $depth || count($items) >= $maxEntries) return;
-    $names = @scandir($dir);
-    if (!is_array($names)) return;
-    $dirs = []; $files = [];
-    foreach ($names as $name) {
-      if ($name === '.' || $name === '..') continue;
-      $abs = $dir . '/' . $name;
-      if (is_link($abs)) continue;
-      if (is_dir($abs)) {
-        if (!$includeIgnored && llc_workspace_is_ignored_dir($name)) continue;
-        $dirs[] = $name;
-      } else if (is_file($abs)) $files[] = $name;
-    }
-    natcasesort($dirs); natcasesort($files);
-    foreach (array_merge($dirs, $files) as $name) {
-      if (count($items) >= $maxEntries) return;
-      $abs = $dir . '/' . $name;
-      $itemRel = ltrim($baseRel . '/' . $name, '/');
-      if (is_dir($abs)) {
-        $items[] = ['path'=>$itemRel,'type'=>'directory'];
-        $walk($abs, $itemRel, $level + 1);
-      } else {
-        $items[] = ['path'=>$itemRel,'type'=>'file','size'=>(int)(@filesize($abs) ?: 0)];
-      }
-    }
-  };
-  $walk($start, $rel, 1);
-  return ['ok'=>true,'workspace'=>['id'=>$ctx['id'],'name'=>$ctx['name'],'access'=>$ctx['access']], 'path'=>$rel, 'items'=>$items, 'truncated'=>count($items) >= $maxEntries];
-}
-
-function llc_workspace_search_result(array $ctx, array $args): array {
-  $ctx = llc_workspace_require_context($ctx, false);
-  $workspaceId = (string)$ctx['id'];
-  $query = (string)($args['query'] ?? '');
-  if ($query === '') throw new RuntimeException('workspace_search: missing query');
-  $rel = llc_workspace_normalize_rel((string)($args['path'] ?? ''), true);
-  $regex = !empty($args['regex']);
-  $caseSensitive = !empty($args['case_sensitive']);
-  $include = trim((string)($args['include'] ?? ''));
-  $maxMatches = max(1, min(300, (int)($args['max_matches'] ?? 80)));
-  $includeIgnored = !empty($args['include_ignored']);
-  $root = llc_workspace_path($workspaceId, $rel, true);
-  llc_workspace_assert_no_symlink_path($workspaceId, $rel, true);
-  if (!is_dir($root) && !is_file($root)) throw new RuntimeException('Search path not found');
-  $pattern = null;
-  if ($regex) {
-    $flags = 'u' . ($caseSensitive ? '' : 'i');
-    $pattern = '~' . str_replace('~', '\\~', $query) . '~' . $flags;
-    if (@preg_match($pattern, '') === false) throw new RuntimeException('Invalid regular expression');
-  }
-  $matches = [];
-  $scanFile = function(string $file, string $fileRel) use (&$matches, $maxMatches, $query, $regex, $caseSensitive, $pattern, $include): void {
-    if (count($matches) >= $maxMatches) return;
-    if ($include !== '' && !llc_workspace_glob_match($include, $fileRel)) return;
-    $size = (int)(@filesize($file) ?: 0);
-    if ($size > 5 * 1024 * 1024 || llc_workspace_is_binary($file)) return;
-    $h = @fopen($file, 'rb');
-    if (!is_resource($h)) return;
-    $lineNo = 0;
-    while (($line = fgets($h)) !== false) {
-      $lineNo++;
-      $hit = $regex ? (bool)preg_match($pattern, $line) : ($caseSensitive ? str_contains($line, $query) : stripos($line, $query) !== false);
-      if (!$hit) continue;
-      $snippet = rtrim($line, "\r\n");
-      if (strlen($snippet) > 1200) $snippet = substr($snippet, 0, 1200) . '…';
-      $matches[] = ['path'=>$fileRel,'line'=>$lineNo,'text'=>$snippet];
-      if (count($matches) >= $maxMatches) break;
-    }
-    fclose($h);
-  };
-  if (is_file($root)) {
-    $scanFile($root, $rel);
-  } else {
-    $dirIt = new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS);
-    $filterIt = new RecursiveCallbackFilterIterator($dirIt, function($current) use ($includeIgnored) {
-      if ($current->isLink()) return false;
-      if ($current->isDir() && !$includeIgnored && llc_workspace_is_ignored_dir($current->getFilename())) return false;
-      return true;
-    });
-    $it = new RecursiveIteratorIterator($filterIt);
-    $rootNorm = rtrim(str_replace('\\','/',$root), '/');
-    foreach ($it as $f) {
-      if (count($matches) >= $maxMatches) break;
-      if ($f->isLink() || !$f->isFile()) continue;
-      $abs = $f->getPathname();
-      $absNorm = str_replace('\\','/',$abs);
-      $subPath = str_starts_with($absNorm, $rootNorm . '/') ? substr($absNorm, strlen($rootNorm) + 1) : basename($absNorm);
-      $fileRel = ltrim($rel . '/' . $subPath, '/');
-      $scanFile($abs, $fileRel);
-    }
-  }
-  return ['ok'=>true,'query'=>$query,'regex'=>$regex,'matches'=>$matches,'truncated'=>count($matches) >= $maxMatches];
-}
-
-function llc_workspace_read_result(array $ctx, array $args): array {
-  $ctx = llc_workspace_require_context($ctx, false);
-  $workspaceId = (string)$ctx['id'];
-  $rel = llc_workspace_normalize_rel((string)($args['path'] ?? ''));
-  llc_workspace_assert_no_symlink_path($workspaceId, $rel, true);
-  $file = llc_workspace_path($workspaceId, $rel);
-  if (!is_file($file)) throw new RuntimeException('File not found: ' . $rel);
-  if (llc_workspace_is_binary($file)) throw new RuntimeException('Binary files cannot be read as text');
-  $size = (int)(@filesize($file) ?: 0);
-  if ($size > 5 * 1024 * 1024) throw new RuntimeException('File is too large to read (5 MB max)');
-  $start = max(1, (int)($args['start_line'] ?? 1));
-  $end = max($start, (int)($args['end_line'] ?? ($start + 399)));
-  if (($end - $start + 1) > 1000) $end = $start + 999;
-  $h = @fopen($file, 'rb');
-  if (!is_resource($h)) throw new RuntimeException('Could not read file');
-  $lineNo = 0; $lastReturned = 0; $out = []; $outBytes = 0; $truncated = false;
-  while (($line = fgets($h)) !== false) {
-    $lineNo++;
-    if ($lineNo < $start) continue;
-    if ($lineNo > $end) { $truncated = true; break; }
-    $line = rtrim($line, "\r\n");
-    if (strlen($line) > 12000) $line = substr($line, 0, 12000) . '…';
-    $rendered = $lineNo . ': ' . $line;
-    $out[] = $rendered;
-    $outBytes += strlen($rendered) + 1;
-    $lastReturned = $lineNo;
-    if ($outBytes > 120000) { $truncated = true; break; }
-  }
-  fclose($h);
-  return ['ok'=>true,'path'=>$rel,'start_line'=>$start,'end_line'=>$lastReturned,'sha256'=>hash_file('sha256',$file),'size'=>$size,'content'=>implode("\n",$out),'truncated'=>$truncated];
-}
-
-function llc_workspace_validate_snapshot_id(string $snapshotId): string {
-  $snapshotId = trim($snapshotId);
-  if (!preg_match('/^snap_\d{8}_\d{6}_[A-Za-z0-9]+$/', $snapshotId)) throw new RuntimeException('Invalid snapshot id');
-  return $snapshotId;
-}
-
-function llc_workspace_snapshot_created_at(string $snapshotId): ?string {
-  if (!preg_match('/^snap_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})_/', $snapshotId, $m)) return null;
-  return $m[1] . '-' . $m[2] . '-' . $m[3] . 'T' . $m[4] . ':' . $m[5] . ':' . $m[6] . 'Z';
-}
-
-function llc_workspace_snapshot_file_path(string $workspaceId, string $snapshotId, string $rel): string {
-  $snapshotId = llc_workspace_validate_snapshot_id($snapshotId);
-  $rel = llc_workspace_normalize_rel($rel);
-  $root = llc_workspace_snapshots_dir($workspaceId) . '/' . $snapshotId;
-  if (!is_dir($root) || is_link($root)) throw new RuntimeException('Snapshot not found: ' . $snapshotId);
-  $cur = $root;
-  foreach (explode('/', $rel) as $part) {
-    $cur .= '/' . $part;
-    if (is_link($cur)) throw new RuntimeException('Symbolic links are not allowed in workspace snapshots');
-  }
-  return $cur;
-}
-
-function llc_workspace_snapshot_files(string $snapshotDir): array {
-  if (!is_dir($snapshotDir) || is_link($snapshotDir)) return [];
-  $out = [];
-  $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($snapshotDir, FilesystemIterator::SKIP_DOTS));
-  $root = rtrim(str_replace('\\', '/', $snapshotDir), '/');
-  foreach ($it as $f) {
-    if ($f->isLink() || !$f->isFile()) continue;
-    $abs = str_replace('\\', '/', $f->getPathname());
-    $rel = str_starts_with($abs, $root . '/') ? substr($abs, strlen($root) + 1) : $f->getFilename();
-    try { $rel = llc_workspace_normalize_rel($rel); } catch (Throwable $e) { continue; }
-    $out[] = ['path'=>$rel, 'size'=>(int)($f->getSize() ?: 0)];
-  }
-  usort($out, fn($a,$b) => strnatcasecmp((string)$a['path'], (string)$b['path']));
-  return $out;
-}
-
-function llc_workspace_snapshots_result(array $ctx, array $args): array {
-  $ctx = llc_workspace_require_context($ctx, false);
-  $workspaceId = (string)$ctx['id'];
-  $filter = llc_workspace_normalize_rel((string)($args['path'] ?? ''), true);
-  $limit = max(1, min(100, (int)($args['limit'] ?? 20)));
-  $dir = llc_workspace_snapshots_dir($workspaceId);
-  $items = @scandir($dir);
-  if (!is_array($items)) return ['ok'=>true,'path'=>$filter,'snapshots'=>[],'truncated'=>false];
-  $ids = [];
-  foreach ($items as $item) {
-    if (!str_starts_with($item, 'snap_')) continue;
-    $snapDir = $dir . '/' . $item;
-    if (!is_dir($snapDir) || is_link($snapDir)) continue;
-    try { llc_workspace_validate_snapshot_id($item); } catch (Throwable $e) { continue; }
-    $ids[] = $item;
-  }
-  rsort($ids, SORT_STRING);
-  $out = [];
-  $matched = 0;
-  foreach ($ids as $snapshotId) {
-    $snapDir = $dir . '/' . $snapshotId;
-    foreach (llc_workspace_snapshot_files($snapDir) as $file) {
-      if ($filter !== '' && (string)$file['path'] !== $filter) continue;
-      $matched++;
-      if (count($out) >= $limit) continue;
-      $out[] = [
-        'snapshot_id'=>$snapshotId,
-        'created_at'=>llc_workspace_snapshot_created_at($snapshotId),
-        'path'=>(string)$file['path'],
-        'size'=>(int)$file['size'],
-      ];
-    }
-  }
-  return ['ok'=>true,'path'=>$filter,'snapshots'=>$out,'truncated'=>$matched > count($out)];
-}
-
-function llc_workspace_read_text_file_result(string $file, string $rel, int $start, int $end, array $extra = []): array {
-  if (!is_file($file) || is_link($file)) throw new RuntimeException('File not found: ' . $rel);
-  if (llc_workspace_is_binary($file)) throw new RuntimeException('Binary files cannot be read as text');
-  $size = (int)(@filesize($file) ?: 0);
-  if ($size > 5 * 1024 * 1024) throw new RuntimeException('File is too large to read (5 MB max)');
-  $start = max(1, $start);
-  $end = max($start, $end);
-  if (($end - $start + 1) > 1000) $end = $start + 999;
-  $h = @fopen($file, 'rb');
-  if (!is_resource($h)) throw new RuntimeException('Could not read file');
-  $lineNo = 0; $lastReturned = 0; $out = []; $outBytes = 0; $truncated = false;
-  while (($line = fgets($h)) !== false) {
-    $lineNo++;
-    if ($lineNo < $start) continue;
-    if ($lineNo > $end) { $truncated = true; break; }
-    $line = rtrim($line, "\r\n");
-    if (strlen($line) > 12000) $line = substr($line, 0, 12000) . '…';
-    $rendered = $lineNo . ': ' . $line;
-    $out[] = $rendered;
-    $outBytes += strlen($rendered) + 1;
-    $lastReturned = $lineNo;
-    if ($outBytes > 120000) { $truncated = true; break; }
-  }
-  fclose($h);
-  return $extra + ['ok'=>true,'path'=>$rel,'start_line'=>$start,'end_line'=>$lastReturned,'sha256'=>hash_file('sha256',$file),'size'=>$size,'content'=>implode("\n",$out),'truncated'=>$truncated];
-}
-
-function llc_workspace_snapshot_read_result(array $ctx, array $args): array {
-  $ctx = llc_workspace_require_context($ctx, false);
-  $workspaceId = (string)$ctx['id'];
-  $rel = llc_workspace_normalize_rel((string)($args['path'] ?? ''));
-  $snapshotId = llc_workspace_validate_snapshot_id((string)($args['snapshot_id'] ?? ''));
-  $file = llc_workspace_snapshot_file_path($workspaceId, $snapshotId, $rel);
-  $start = max(1, (int)($args['start_line'] ?? 1));
-  $end = max($start, (int)($args['end_line'] ?? ($start + 399)));
-  return llc_workspace_read_text_file_result($file, $rel, $start, $end, ['snapshot_id'=>$snapshotId]);
-}
-
-function llc_workspace_diff_split_lines(string $content): array {
-  if ($content === '') return [];
-  $content = str_replace("\r\n", "\n", str_replace("\r", "\n", $content));
-  $lines = explode("\n", $content);
-  if (str_ends_with($content, "\n")) array_pop($lines);
-  return $lines;
-}
-
-function llc_workspace_myers_diff_ops(array $a, array $b, int $maxEditDistance = 800): array {
-  $n = count($a); $m = count($b);
-  $maxEditDistance = max(1, min(2000, $maxEditDistance));
-  if ($n === 0) return array_map(fn($line) => ['type'=>'+','line'=>$line], $b);
-  if ($m === 0) return array_map(fn($line) => ['type'=>'-','line'=>$line], $a);
-  $max = $n + $m;
-  $v = [1 => 0];
-  $trace = [];
-  $endD = 0;
-  for ($d = 0; $d <= $max; $d++) {
-    if ($d > $maxEditDistance) throw new RuntimeException('Files differ too extensively for a compact workspace diff; inspect the relevant snapshot/current ranges directly instead');
-    $next = [];
-    for ($k = -$d; $k <= $d; $k += 2) {
-      $left = $v[$k - 1] ?? PHP_INT_MIN;
-      $right = $v[$k + 1] ?? PHP_INT_MIN;
-      if ($k === -$d || ($k !== $d && $left < $right)) $x = max(0, $right);
-      else $x = max(0, $left + 1);
-      $y = $x - $k;
-      while ($x < $n && $y < $m && $y >= 0 && $a[$x] === $b[$y]) { $x++; $y++; }
-      $next[$k] = $x;
-      if ($x >= $n && $y >= $m) {
-        $trace[] = $next;
-        $endD = $d;
-        break 2;
-      }
-    }
-    $trace[] = $next;
-    $v = $next;
-  }
-  $x = $n; $y = $m; $ops = [];
-  for ($d = $endD; $d > 0; $d--) {
-    $prev = $trace[$d - 1] ?? [];
-    $k = $x - $y;
-    $left = $prev[$k - 1] ?? PHP_INT_MIN;
-    $right = $prev[$k + 1] ?? PHP_INT_MIN;
-    if ($k === -$d || ($k !== $d && $left < $right)) $prevK = $k + 1;
-    else $prevK = $k - 1;
-    $prevX = max(0, (int)($prev[$prevK] ?? 0));
-    $prevY = $prevX - $prevK;
-    while ($x > $prevX && $y > $prevY) {
-      $ops[] = ['type'=>' ','line'=>$a[$x - 1]];
-      $x--; $y--;
-    }
-    if ($x === $prevX) {
-      if ($y > 0) { $ops[] = ['type'=>'+','line'=>$b[$y - 1]]; $y--; }
-    } else {
-      if ($x > 0) { $ops[] = ['type'=>'-','line'=>$a[$x - 1]]; $x--; }
-    }
-  }
-  while ($x > 0 && $y > 0) {
-    $ops[] = ['type'=>' ','line'=>$a[$x - 1]];
-    $x--; $y--;
-  }
-  while ($x > 0) { $ops[] = ['type'=>'-','line'=>$a[$x - 1]]; $x--; }
-  while ($y > 0) { $ops[] = ['type'=>'+','line'=>$b[$y - 1]]; $y--; }
-  return array_reverse($ops);
-}
-
-function llc_workspace_unified_diff(array $ops, string $fromLabel, string $toLabel, int $contextLines = 3, int $maxBytes = 120000): array {
-  $contextLines = max(0, min(12, $contextLines));
-  $records = [];
-  $old = 1; $new = 1; $added = 0; $removed = 0;
-  foreach ($ops as $op) {
-    $type = (string)($op['type'] ?? ' ');
-    $line = (string)($op['line'] ?? '');
-    $record = ['type'=>$type,'line'=>$line,'old_before'=>$old,'new_before'=>$new,'old_line'=>null,'new_line'=>null];
-    if ($type === ' ') { $record['old_line']=$old++; $record['new_line']=$new++; }
-    elseif ($type === '-') { $record['old_line']=$old++; $removed++; }
-    elseif ($type === '+') { $record['new_line']=$new++; $added++; }
-    $records[] = $record;
-  }
-  $changes = [];
-  foreach ($records as $i=>$r) if ($r['type'] !== ' ') $changes[] = $i;
-  $header = '--- ' . $fromLabel . "\n" . '+++ ' . $toLabel . "\n";
-  if (empty($changes)) return ['diff'=>$header, 'added_lines'=>0, 'removed_lines'=>0, 'truncated'=>false, 'changed'=>false];
-  $ranges = [];
-  foreach ($changes as $idx) {
-    $start = max(0, $idx - $contextLines);
-    $end = min(count($records) - 1, $idx + $contextLines);
-    if (!empty($ranges) && $start <= $ranges[count($ranges)-1][1] + 1) $ranges[count($ranges)-1][1] = max($ranges[count($ranges)-1][1], $end);
-    else $ranges[] = [$start,$end];
-  }
-  $out = $header; $truncated = false;
-  foreach ($ranges as [$start,$end]) {
-    $slice = array_slice($records, $start, $end - $start + 1);
-    $oldCount = 0; $newCount = 0;
-    foreach ($slice as $r) { if ($r['type'] !== '+') $oldCount++; if ($r['type'] !== '-') $newCount++; }
-    $first = $slice[0];
-    $oldStart = (int)$first['old_before'];
-    $newStart = (int)$first['new_before'];
-    if ($oldCount === 0) $oldStart = max(0, $oldStart - 1);
-    if ($newCount === 0) $newStart = max(0, $newStart - 1);
-    $chunk = '@@ -' . $oldStart . ',' . $oldCount . ' +' . $newStart . ',' . $newCount . " @@\n";
-    foreach ($slice as $r) {
-      $line = (string)$r['line'];
-      if (strlen($line) > 12000) $line = substr($line, 0, 12000) . '…';
-      $chunk .= $r['type'] . $line . "\n";
-    }
-    if (strlen($out) + strlen($chunk) > $maxBytes) { $truncated = true; break; }
-    $out .= $chunk;
-  }
-  return ['diff'=>rtrim($out, "\n"), 'added_lines'=>$added, 'removed_lines'=>$removed, 'truncated'=>$truncated, 'changed'=>true];
-}
-
-function llc_workspace_diff_read_file(string $file, string $label): string {
-  if (!is_file($file) || is_link($file)) throw new RuntimeException('File not found for diff: ' . $label);
-  if (llc_workspace_is_binary($file)) throw new RuntimeException('Binary files cannot be diffed as text');
-  $size = (int)(@filesize($file) ?: 0);
-  if ($size > 1024 * 1024) throw new RuntimeException('File is too large to diff (1 MB max)');
-  $content = file_get_contents($file);
-  if (!is_string($content)) throw new RuntimeException('Could not read file for diff');
-  return $content;
-}
-
-function llc_workspace_diff_result(array $ctx, array $args): array {
-  $ctx = llc_workspace_require_context($ctx, false);
-  $workspaceId = (string)$ctx['id'];
-  $rel = llc_workspace_normalize_rel((string)($args['path'] ?? ''));
-  $baseId = llc_workspace_validate_snapshot_id((string)($args['snapshot_id'] ?? ''));
-  $compareRaw = trim((string)($args['compare_snapshot_id'] ?? ''));
-  $compareId = $compareRaw !== '' ? llc_workspace_validate_snapshot_id($compareRaw) : null;
-  $baseFile = llc_workspace_snapshot_file_path($workspaceId, $baseId, $rel);
-  $baseContent = llc_workspace_diff_read_file($baseFile, $baseId . '/' . $rel);
-  if ($compareId !== null) {
-    $compareFile = llc_workspace_snapshot_file_path($workspaceId, $compareId, $rel);
-    $compareContent = llc_workspace_diff_read_file($compareFile, $compareId . '/' . $rel);
-    $toLabel = $compareId . '/' . $rel;
-  } else {
-    llc_workspace_assert_no_symlink_path($workspaceId, $rel, true);
-    $compareFile = llc_workspace_path($workspaceId, $rel);
-    if (is_file($compareFile)) {
-      $compareContent = llc_workspace_diff_read_file($compareFile, 'current/' . $rel);
-    } elseif (!file_exists($compareFile)) {
-      $compareContent = '';
-    } else {
-      throw new RuntimeException('Current path is not a regular file: ' . $rel);
-    }
-    $toLabel = 'current/' . $rel;
-  }
-  $a = llc_workspace_diff_split_lines($baseContent);
-  $b = llc_workspace_diff_split_lines($compareContent);
-  if (count($a) + count($b) > 12000) throw new RuntimeException('File has too many lines to diff safely (12,000 combined line limit)');
-  $ops = llc_workspace_myers_diff_ops($a, $b);
-  $rendered = llc_workspace_unified_diff($ops, $baseId . '/' . $rel, $toLabel, (int)($args['context_lines'] ?? 3), 120000);
-  return ['ok'=>true,'path'=>$rel,'snapshot_id'=>$baseId,'compare_snapshot_id'=>$compareId,'compare_target'=>$compareId !== null ? 'snapshot' : 'current'] + $rendered;
-}
-
-function llc_workspace_mkdir_result(PDO $db, array $ctx, array $args): array {
-  $ctx = llc_workspace_require_context($ctx, true);
-  $workspaceId = (string)$ctx['id'];
-  $rel = llc_workspace_normalize_rel((string)($args['path'] ?? ''));
-  llc_workspace_assert_no_symlink_path($workspaceId, $rel, true);
-  $dir = llc_workspace_path($workspaceId, $rel);
-  if (is_dir($dir)) return ['ok'=>true,'path'=>$rel,'created'=>false,'existed'=>true];
-  if (file_exists($dir) || is_link($dir)) throw new RuntimeException('Path already exists and is not a directory');
-  if (!mkdir($dir, 0775, true) && !is_dir($dir)) throw new RuntimeException('Could not create directory');
-  llc_workspace_assert_no_symlink_path($workspaceId, $rel, true);
-  llc_workspace_touch($db, $workspaceId);
-  return ['ok'=>true,'path'=>$rel,'created'=>true,'existed'=>false];
-}
-
-function llc_workspace_rmdir_result(PDO $db, array $ctx, array $args): array {
-  $ctx = llc_workspace_require_context($ctx, true);
-  $workspaceId = (string)$ctx['id'];
-  $rel = llc_workspace_normalize_rel((string)($args['path'] ?? ''));
-  llc_workspace_assert_no_symlink_path($workspaceId, $rel, true);
-  $dir = llc_workspace_path($workspaceId, $rel);
-  if (is_link($dir)) throw new RuntimeException('Symbolic links are not allowed in workspaces');
-  if (!file_exists($dir)) throw new RuntimeException('Directory does not exist');
-  if (!is_dir($dir)) throw new RuntimeException('Path is not a directory');
-  $items = @scandir($dir);
-  if (!is_array($items)) throw new RuntimeException('Could not inspect directory');
-  foreach ($items as $item) {
-    if ($item !== '.' && $item !== '..') throw new RuntimeException('Directory is not empty');
-  }
-  if (!@rmdir($dir)) throw new RuntimeException('Could not remove directory');
-  llc_workspace_touch($db, $workspaceId);
-  return ['ok'=>true,'path'=>$rel,'removed'=>true];
-}
-
-function llc_workspace_prune_snapshots(string $workspaceId, int $keep = 100): void {
-  $dir = llc_workspace_snapshots_dir($workspaceId);
-  $items = @scandir($dir);
-  if (!is_array($items)) return;
-  $snaps = [];
-  foreach ($items as $item) {
-    if (str_starts_with($item, 'snap_') && is_dir($dir . '/' . $item) && !is_link($dir . '/' . $item)) $snaps[] = $item;
-  }
-  rsort($snaps, SORT_STRING);
-  foreach (array_slice($snaps, max(1, $keep)) as $old) llc_workspace_remove_tree($dir . '/' . $old);
-}
-
-function llc_workspace_snapshot_file(array $ctx, string $rel): ?string {
-  $workspaceId = (string)$ctx['id'];
-  $file = llc_workspace_path($workspaceId, $rel);
-  if (!is_file($file)) return null;
-  $snapId = 'snap_' . gmdate('Ymd_His') . '_' . bin2hex(random_bytes(4));
-  $dest = llc_workspace_snapshots_dir($workspaceId) . '/' . $snapId . '/' . $rel;
-  $dir = dirname($dest);
-  if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) throw new RuntimeException('Could not create workspace snapshot');
-  if (!copy($file, $dest)) throw new RuntimeException('Could not create workspace snapshot');
-  llc_workspace_prune_snapshots($workspaceId, 100);
-  return $snapId;
-}
-
-function llc_workspace_write_file(array $ctx, string $rel, string $content): array {
-  $workspaceId = (string)$ctx['id'];
-  if (strlen($content) > 5 * 1024 * 1024) throw new RuntimeException('Content exceeds the 5 MB file limit');
-  llc_workspace_mkdir_parent($workspaceId, $rel);
-  $file = llc_workspace_path($workspaceId, $rel);
-  $tmp = $file . '.llc_tmp_' . bin2hex(random_bytes(4));
-  if (file_put_contents($tmp, $content, LOCK_EX) === false) throw new RuntimeException('Could not write temporary file');
-  if (!@rename($tmp, $file)) {
-    if (is_file($file) && !@unlink($file)) { @unlink($tmp); throw new RuntimeException('Could not replace file'); }
-    if (!@rename($tmp, $file)) { @unlink($tmp); throw new RuntimeException('Could not finalize file write'); }
-  }
-  return ['sha256'=>hash_file('sha256',$file),'size'=>(int)(@filesize($file) ?: 0)];
-}
-
-function llc_workspace_write_result(PDO $db, array $ctx, array $args): array {
-  $ctx = llc_workspace_require_context($ctx, true);
-  $rel = llc_workspace_normalize_rel((string)($args['path'] ?? ''));
-  llc_workspace_assert_no_symlink_path((string)$ctx['id'], $rel, true);
-  $file = llc_workspace_path((string)$ctx['id'], $rel);
-  $exists = is_file($file);
-  if (file_exists($file) && !$exists) throw new RuntimeException('Path is not a regular file');
-  if (!$exists && array_key_exists('create', $args) && empty($args['create'])) throw new RuntimeException('File does not exist and create=false');
-  $expected = trim((string)($args['expected_sha256'] ?? ''));
-  if ($exists && $expected === '') throw new RuntimeException('Read the existing file first and supply expected_sha256 before overwriting it');
-  if ($expected !== '') {
-    if (!$exists) throw new RuntimeException('expected_sha256 was supplied but the file does not exist');
-    $actual = hash_file('sha256',$file);
-    if (!hash_equals(strtolower($expected), strtolower($actual))) throw new RuntimeException('File changed since it was read (SHA-256 mismatch)');
-  }
-  $snapshotId = $exists ? llc_workspace_snapshot_file($ctx, $rel) : null;
-  $meta = llc_workspace_write_file($ctx, $rel, (string)($args['content'] ?? ''));
-  llc_workspace_touch($db, (string)$ctx['id']);
-  return ['ok'=>true,'path'=>$rel,'created'=>!$exists,'snapshot_id'=>$snapshotId] + $meta;
-}
-
-function llc_workspace_replace_result(PDO $db, array $ctx, array $args): array {
-  $ctx = llc_workspace_require_context($ctx, true);
-  $rel = llc_workspace_normalize_rel((string)($args['path'] ?? ''));
-  llc_workspace_assert_no_symlink_path((string)$ctx['id'], $rel, true);
-  $file = llc_workspace_path((string)$ctx['id'], $rel);
-  if (!is_file($file)) throw new RuntimeException('File not found: ' . $rel);
-  if (llc_workspace_is_binary($file)) throw new RuntimeException('Binary files cannot be edited as text');
-  $size = (int)(@filesize($file) ?: 0);
-  if ($size > 5 * 1024 * 1024) throw new RuntimeException('File is too large to edit (5 MB max)');
-  $expectedHash = trim((string)($args['expected_sha256'] ?? ''));
-  $actualHash = hash_file('sha256',$file);
-  if ($expectedHash === '') throw new RuntimeException('Read the file first and supply expected_sha256 before editing it');
-  if (!hash_equals(strtolower($expectedHash), strtolower($actualHash))) throw new RuntimeException('File changed since it was read (SHA-256 mismatch)');
-  $search = (string)($args['search'] ?? '');
-  if ($search === '') throw new RuntimeException('workspace_replace: missing search');
-  $replacement = (string)($args['replacement'] ?? '');
-  $regex = !empty($args['regex']);
-  $expectedCount = (int)($args['expected_replacements'] ?? 0);
-  if ($expectedCount < 1 || $expectedCount > 10000) throw new RuntimeException('expected_replacements must be between 1 and 10000');
-  $content = file_get_contents($file);
-  if (!is_string($content)) throw new RuntimeException('Could not read file');
-  $count = 0;
-  if ($regex) {
-    $pattern = '~' . str_replace('~', '\\~', $search) . '~u';
-    if (@preg_match($pattern, '') === false) throw new RuntimeException('Invalid regular expression');
-    $next = preg_replace($pattern, $replacement, $content, -1, $count);
-    if (!is_string($next)) throw new RuntimeException('Regular expression replacement failed');
-  } else {
-    $next = str_replace($search, $replacement, $content, $count);
-  }
-  if ($count !== $expectedCount) throw new RuntimeException('Replacement count mismatch: expected ' . $expectedCount . ', found ' . $count);
-  if (!empty($args['dry_run'])) return ['ok'=>true,'path'=>$rel,'dry_run'=>true,'replacements'=>$count,'sha256'=>$actualHash];
-  $snapshotId = llc_workspace_snapshot_file($ctx, $rel);
-  $meta = llc_workspace_write_file($ctx, $rel, $next);
-  llc_workspace_touch($db, (string)$ctx['id']);
-  return ['ok'=>true,'path'=>$rel,'replacements'=>$count,'snapshot_id'=>$snapshotId] + $meta;
-}
-
-function llc_workspace_delete_result(PDO $db, array $ctx, array $args): array {
-  $ctx = llc_workspace_require_context($ctx, true);
-  $rel = llc_workspace_normalize_rel((string)($args['path'] ?? ''));
-  llc_workspace_assert_no_symlink_path((string)$ctx['id'], $rel, true);
-  $file = llc_workspace_path((string)$ctx['id'], $rel);
-  if (!is_file($file)) throw new RuntimeException('Only regular files can be deleted in this version');
-  $expected = trim((string)($args['expected_sha256'] ?? ''));
-  $actual = hash_file('sha256',$file);
-  if ($expected === '') throw new RuntimeException('Read the file first and supply expected_sha256 before deleting it');
-  if (!hash_equals(strtolower($expected), strtolower($actual))) throw new RuntimeException('File changed since it was read (SHA-256 mismatch)');
-  $snapshotId = llc_workspace_snapshot_file($ctx, $rel);
-  if (!@unlink($file)) throw new RuntimeException('Could not delete file');
-  llc_workspace_touch($db, (string)$ctx['id']);
-  return ['ok'=>true,'path'=>$rel,'deleted'=>true,'snapshot_id'=>$snapshotId];
-}
-
-function llc_workspace_restore_result(PDO $db, array $ctx, array $args): array {
-  $ctx = llc_workspace_require_context($ctx, true);
-  $rel = llc_workspace_normalize_rel((string)($args['path'] ?? ''));
-  $snapId = llc_workspace_validate_snapshot_id((string)($args['snapshot_id'] ?? ''));
-  $source = llc_workspace_snapshot_file_path((string)$ctx['id'], $snapId, $rel);
-  if (!is_file($source) || is_link($source)) throw new RuntimeException('Snapshot file not found');
-  $currentSnapshot = is_file(llc_workspace_path((string)$ctx['id'], $rel)) ? llc_workspace_snapshot_file($ctx, $rel) : null;
-  $content = file_get_contents($source);
-  if (!is_string($content)) throw new RuntimeException('Could not read snapshot');
-  $meta = llc_workspace_write_file($ctx, $rel, $content);
-  llc_workspace_touch($db, (string)$ctx['id']);
-  return ['ok'=>true,'path'=>$rel,'restored_from'=>$snapId,'previous_snapshot_id'=>$currentSnapshot] + $meta;
-}
-
 
 function llc_rag_test_action(): void {
   $db = llc_db();
@@ -15527,6 +14323,7 @@ function llc_chat_stream(): void {
   $params = $j['params'] ?? [];
   if (!is_array($params)) $params = [];
   $params = llc_apply_reasoning_effort_param($params, $conn);
+  $params = llc_apply_service_tier_param($params, $conn);
 
   $messages = $j['messages'] ?? [];
   if (!is_array($messages)) $messages = [];
@@ -15568,8 +14365,10 @@ function llc_chat_stream(): void {
   // the HTTP headers and can make reverse proxies buffer the later token stream.
   $pendingRagSources = [];
   $imageEditConfiguredForRequest = !empty($j['webtools']['image']) && llc_image_edit_is_configured($db, $u);
+  $videoI2VConfiguredForRequest = !empty($j['webtools']['video']) && llc_video_is_configured($db,$u,'i2v');
+  $needImageRefs = $imageEditConfiguredForRequest || $videoI2VConfiguredForRequest;
   $availableImageRefs = [];
-  $availableImageInventory = $imageEditConfiguredForRequest ? \LLC\Media\ImageReferences::inventoryLines($messages, 10) : [];
+  $availableImageInventory = $needImageRefs ? \LLC\Media\ImageReferences::inventoryLines($messages, 10) : [];
   if (trim($system) !== '') $oa[] = ['role'=>'system','content'=>$system];
 
   foreach ($messages as $mi=>$m){
@@ -15606,7 +14405,7 @@ function llc_chat_stream(): void {
         if ($type === 'image') {
           $imageRef = \LLC\Media\ImageReferences::refForPosition((int)$mi, $imageOrdinal);
           $imageOrdinal++;
-          if ($imageEditConfiguredForRequest) {
+          if ($needImageRefs) {
             $availableImageRefs[] = $imageRef;
             $parts[] = ['type'=>'text','text'=>'[Image ref: ' . $imageRef . ']'];
           }
@@ -15673,6 +14472,9 @@ function llc_chat_stream(): void {
             $prefix = "File: {$name} ({$mime})" . ($workspaceAttachmentRef !== '' ? "\nWorkspace attachment reference: {$workspaceAttachmentRef}" : '') . ($src!=='' ? "\nSource: {$src}" : '') . "\n\n";
             $parts[] = ['type'=>'text','text'=>$prefix . $txt];
           }
+        }
+        elseif ($type === 'video') {
+          $parts[] = ['type'=>'text','text'=>'Video attached: '.(string)($a['name']??'video').'. The video bytes are not sent to this model.'.$workspaceAttachmentNote];
         }
         elseif ($type === 'rag') {
           $name = (string)($a['name'] ?? 'document');
@@ -15958,7 +14760,67 @@ $payload = array_merge([
   // ---------- tool calling path (non-stream upstream + SSE to client) ----------
   if ($toolsEnabled) {
     $enableImageEdit = $imageEditConfiguredForRequest && !empty($availableImageRefs);
-    $tools = llc_tools_for_request(!empty($j['webtools']['web']), !empty($j['webtools']['search']), !empty($j['webtools']['image']), $enableImageEdit, !empty($j['webtools']['document']), !empty($j['webtools']['code_workspace']), (string)($workspaceContext['access'] ?? 'write'), $availableImageRefs);
+    // Editing can be configured independently, without a generation backend.
+    $enableImageGeneration = !empty($j['webtools']['image']) && (!$imageEditConfiguredForRequest || llc_image_generation_is_configured($db, $u));
+    $tools = llc_tools_for_request(!empty($j['webtools']['web']), !empty($j['webtools']['search']), $enableImageGeneration, $enableImageEdit, !empty($j['webtools']['document']), !empty($j['webtools']['code_workspace']), (string)($workspaceContext['access'] ?? 'write'), $availableImageRefs, llc_image_edit_provider($db, $u));
+    $enableVideo = !empty($j['webtools']['video']) && llc_video_is_configured($db,$u);
+    $enableVideoFromImage = $videoI2VConfiguredForRequest && !empty($availableImageRefs);
+    $videoTool = ['type'=>'function','function'=>[
+      'name'=>'video_generate','description'=>'Generate a new text-to-video clip with the active ComfyUI video workflow profile. The result is a playable video attachment, including audio if the workflow produces it. Pass only explicitly requested overrides; otherwise preserve workflow defaults. For resolution use either aspect_ratio and/or megapixels, or both width and height (not both methods).',
+      'parameters'=>['type'=>'object','properties'=>[
+        'prompt'=>['type'=>'string','description'=>'Describe scene, action, camera movement, and desired sound/dialogue.'],
+        'negative_prompt'=>['type'=>'string','description'=>'Optional explicit negative prompt; otherwise keep the profile default.'],
+        'duration'=>['type'=>'integer','description'=>'Duration in seconds (1–60); omit unless requested.'],
+        'fps'=>['type'=>'integer','description'=>'Frames per second (1–60); omit unless requested. Respect timing constraints of the active workflow.'],
+        'aspect_ratio'=>['type'=>'string','enum'=>['1:1','4:3','3:2','16:9','3:4','2:3','9:16']],
+        'megapixels'=>['type'=>'number','description'=>'Target output megapixels (0.1–8), omit unless requested.'],
+        'width'=>['type'=>'integer','description'=>'Explicit final width (with height), respecting the workflow alignment.'],
+        'height'=>['type'=>'integer','description'=>'Explicit final height (with width), respecting the workflow alignment.'],
+        'seed'=>['type'=>'integer','description'=>'Sampler seed; -1 for random if a seed binding exists.'],
+      ],'required'=>['prompt']]
+    ]];
+    $orVideoProperties=[
+      'prompt'=>['type'=>'string','description'=>'Describe scene, action, camera movement and desired sound.'],
+      'duration'=>['type'=>'integer','description'=>'Duration in seconds; use supported model durations only.'],
+      'resolution'=>['type'=>'string','description'=>'Supported resolution tier, e.g. 720p.'],
+      'aspect_ratio'=>['type'=>'string','description'=>'Supported aspect ratio, e.g. 16:9.'],
+      'size'=>['type'=>'string','description'=>'Exact supported pixel size WIDTHxHEIGHT, alternative to resolution and aspect ratio.'],
+      'seed'=>['type'=>'integer','description'=>'Optional deterministic seed where supported.'],
+      'generate_audio'=>['type'=>'boolean','description'=>'Request audio or silence if explicitly requested.'],
+    ];
+    $sdVideoProperties=array_intersect_key($videoTool['function']['parameters']['properties'],array_flip(['prompt','negative_prompt','duration','fps','width','height','seed']));
+    $sdVideoProperties['video_frames']=['type'=>'integer','description'=>'Target frame count (1–4096), alternative to duration; model aligns frames automatically.'];
+    $sdVideoProperties['fps']['description']='Playback FPS (1–240); omit unless requested. Model may enforce a fixed FPS.';
+    $sdVideoProperties['width']['description']='Explicit pixel width; pass together with height.';
+    $sdVideoProperties['height']['description']='Explicit pixel height; pass together with width.';
+    $sdVideoProperties['steps']=['type'=>'integer','description'=>'Sampling steps, only when explicitly requested.'];
+    $sdVideoProperties['cfg_scale']=['type'=>'number','description'=>'Text CFG scale, only when explicitly requested.'];
+    $orT2V=llc_or_video_config($db,$u,'t2v'); $orI2V=llc_or_video_config($db,$u,'i2v');
+    if ($enableVideo) {
+      if ($orT2V['provider']==='openrouter') {
+        $tool=$videoTool;$tool['function']['description']='Generate a text-to-video clip via the configured OpenRouter model. Omit parameters unless requested. Never resubmit automatically after failure or timeout.';
+        $tool['function']['parameters']['properties']=$orVideoProperties;$tools[]=$tool;
+      } elseif ($orT2V['provider']==='sdcpp') {
+        $tool=$videoTool;$tool['function']['description']='Generate a text-to-video clip using the configured stable-diffusion.cpp server. Preserve defaults unless explicitly requested. Never automatically resubmit.';
+        $tool['function']['parameters']['properties']=$sdVideoProperties;$tools[]=$tool;
+      } else $tools[]=$videoTool;
+    }
+    if ($enableVideoFromImage) {
+      if ($orI2V['provider']==='openrouter') {
+        $count=$orI2V['frame_mode']==='both'?2:1;$properties=$orVideoProperties;$description='Animate chat image(s) via the configured OpenRouter model. Never resubmit automatically after failure or timeout.';
+      } elseif ($orI2V['provider']==='sdcpp') {
+        $count=$orI2V['sdcpp']['frame_mode']==='both'?2:1;$properties=$sdVideoProperties;$description='Animate chat image(s) using stable-diffusion.cpp. Preserve defaults unless explicitly requested. Never automatically resubmit.';
+      } else {
+        $vp=\LLC\Media\ComfyUI\VideoWorkflow::active(llc_video_config($db,$u,'i2v'));
+        $plan=$vp['plan'];$count=(int)$plan['image_count'];
+        $properties=array_intersect_key($videoTool['function']['parameters']['properties'],array_flip(array_column($plan['bindings'],'param')));
+        $description='Animate existing chat image(s) with the active ComfyUI Image-to-Video workflow. Describe motion, camera and audio. Preserve workflow defaults unless the user explicitly requests supported overrides.';
+      }
+      $properties['images']=['type'=>'array','items'=>['type'=>'string','enum'=>array_values(array_unique($availableImageRefs))],'minItems'=>$count,'maxItems'=>$count,'description'=>$count===2?'Exactly two chat image refs: first frame, then last frame.':'Exactly one chat image ref for the starting image.'];
+      $tools[]=['type'=>'function','function'=>['name'=>'video_from_image','description'=>$description,'parameters'=>['type'=>'object','properties'=>$properties,'required'=>['prompt','images']]]];
+    }
+    $enableVideoResume=!empty($j['webtools']['video'])&&(llc_or_video_ready($db,$u,'t2v')||llc_or_video_ready($db,$u,'i2v'));
+    if ($enableVideoResume) $tools[]=['type'=>'function','function'=>['name'=>'video_resume','description'=>'Retrieve a previously submitted OpenRouter video job owned by this user. Only use when the user explicitly requests recovery. No new generation is submitted.','parameters'=>['type'=>'object','properties'=>['job_id'=>['type'=>'string','description'=>'Exact existing job ID supplied by the user or returned by a video tool.']],'required'=>['job_id']]]];
     $customEnabled = (isset($j['webtools']['custom_tools']) && is_array($j['webtools']['custom_tools'])) ? $j['webtools']['custom_tools'] : [];
     $customTools = llc_custom_tools_openai($db, $u, $customEnabled);
     $mcpEnabled = (isset($j['webtools']['mcp_servers']) && is_array($j['webtools']['mcp_servers'])) ? $j['webtools']['mcp_servers'] : [];
@@ -16044,6 +14906,38 @@ $payload = array_merge([
 
     // Light hint so the model actually uses the tool when needed.
     $hintParts = [];
+    if ($enableVideo) {
+      $hintParts[] = "For videos generated from text alone use video_generate, not image_generate. Never use text-to-video as a substitute for animating a supplied image. Do not invent video parameters unless explicitly requested; describe audio in the prompt. After success, do not repeat the call.";
+      if ($orT2V['provider']==='openrouter') $hintParts[]='OpenRouter T2V model: '.$orT2V['model'].'. Use resolution/aspect_ratio or size; omit all unspecified overrides. Never automatically retry a video submission.';
+      elseif ($orT2V['provider']==='sdcpp') $hintParts[]='SD.cpp T2V: omit unspecified overrides. Use duration or video_frames, and width together with height. Never automatically resubmit.';
+      else {
+      $vc=llc_video_config($db,$u);
+      foreach ($vc['profiles'] as $vp) if ($vp['id']===$vc['active']) {
+        $vb=$vp['plan']??\LLC\Media\ComfyUI\VideoWorkflow::effectivePlan($vp['workflow'],$vp['bindings']??[]);
+        $hintParts[] = "Active video workflow detector: " . $vb['detector'] . ". Supported parameters: " . implode(', ',array_unique(array_column($vb['bindings'],'param'))) . ". Only pass supported overrides.";
+        if (!empty($vb['ltx_timing'])) $hintParts[] = "For LTX 2.5, duration × FPS must be divisible by 8. Explicit dimensions must be multiples of " . $vb['dimension_multiple'] . ".";
+        if (!empty($vb['fixed_fps'])) $hintParts[] = "This workflow has fixed " . $vb['fixed_fps'] . " FPS for audio/video timing. Omit FPS overrides.";
+        if (($vb['timing']??null)==='direct-4n1') $hintParts[] = "Duration is in seconds and is automatically aligned to the nearest 4n+1 frames.";
+        if (($vb['timing']??null)==='formula-4n1') $hintParts[] = "For Wan 2.2 14B, duration × FPS must be divisible by 4. The workflow adds one frame.";
+        if (empty($vb['ltx_timing']) && ($vb['dimension_multiple']??1)>1) $hintParts[] = "Explicit dimensions must be multiples of " . $vb['dimension_multiple'] . ".";
+        break;
+      }
+      }
+    }
+    if ($videoI2VConfiguredForRequest) {
+      if ($enableVideoFromImage && $orI2V['provider']==='openrouter') {
+        $hintParts[]='Use video_from_image for OpenRouter I2V model '.$orI2V['model'].'. Pass exactly '.($orI2V['frame_mode']==='both'?2:1).' refs from AVAILABLE IMAGES in first/last order. Never invent refs or retry submission automatically.';
+      } else if ($enableVideoFromImage && $orI2V['provider']==='sdcpp') {
+        $hintParts[]='SD.cpp I2V: pass exactly '.($orI2V['sdcpp']['frame_mode']==='both'?2:1).' chat image reference(s) in first/last order. Never invent refs or automatically resubmit.';
+      } else if ($enableVideoFromImage) {
+        $vp=\LLC\Media\ComfyUI\VideoWorkflow::active(llc_video_config($db,$u,'i2v')); $vb=$vp['plan'];
+        $hintParts[]="To animate existing images, use video_from_image, not video_generate or image_edit. Pass exactly ".$vb['image_count']." explicit image ref(s) from AVAILABLE IMAGES, ordered first frame then last frame if two. Never guess a ref or reuse a template image. If two frames are required, ask for a missing second image unless the user explicitly wants the same image as both frames. Do not invent overrides. After success do not repeat the call.";
+        if (!empty($vb['ltx_timing'])) $hintParts[]="For LTX I2V, duration × FPS must be divisible by 8.";
+        if (!empty($vb['fixed_fps'])) $hintParts[]="The I2V workflow uses fixed ".$vb['fixed_fps']." FPS. Omit FPS overrides.";
+        if (($vb['timing']??null)==='formula-4n1') $hintParts[]="For Wan I2V, duration × FPS must be divisible by 4.";
+      } else $hintParts[]='Image-to-video is configured but there is no image reference in this chat. Ask for the source image before animating.';
+    }
+    if ($enableVideoResume) $hintParts[]='For explicit recovery of an existing OpenRouter job use video_resume with its exact job ID. Never submit another job to recover an old one.';
     if (!empty($j['webtools']['search'])) $hintParts[] = "For finding sources, call web_search({q, type}).";
     if (!empty($j['webtools']['web'])) $hintParts[] = "For reading the content behind a link, call web_read({url}).";
     if (!empty($j['webtools']['document'])) $hintParts[] = "Document contents are not in the prompt. Use document_search for identifiable text and document_read for targeted ranges; use document_read({mode:'full'}) when whole-document understanding is genuinely necessary. Before editing, use the returned current version and SHA-256. Prefer document_replace, document_insert or document_append for local edits. Use document_write only for an intentional complete rewrite with confirm_full_rewrite:true. Use document_create for new documents, document_select to switch, and document_history/document_get_version/document_revert for version work.";
@@ -16091,18 +14985,28 @@ $payload = array_merge([
     if ($mcpContextEnabled) {
       $hintParts[] = "MCP result context follows the configured thresholds exactly: results up to Externalize above stay inline without an artifact; larger results are stored under an exact art_... ID. If the result is at or below Full first pass up to, the current model pass receives it completely once and later rounds receive only the bounded preview. If it exceeds Full first pass up to, the current pass receives the preview immediately. Never use a process job ID beginning with web_ as an artifact ID. When a result is marked full_first_pass, it is already complete and must not be re-read. In later rounds use artifact_search first and artifact_read only for bounded sections. Temporary artifacts are deleted when this agent run finishes, aborts, or the chat is deleted.";
     }
-    if ($imageEditConfiguredForRequest && !empty($availableImageInventory)) {
-      $hintParts[] = "AVAILABLE IMAGES FOR image_edit (choose the exact ref(s); list order maps to ComfyUI input order):\n" . implode("\n", $availableImageInventory);
+    if ($needImageRefs && !empty($availableImageInventory)) {
+      $hintParts[] = "AVAILABLE IMAGES (choose the exact ref(s) in the intended input order):\n" . implode("\n", $availableImageInventory);
     }
-    if (!empty($j['webtools']['image'])) {
+    if ($enableImageGeneration) {
       $imgProvider = (string)(llc_image_cfg_get($db, $u, 'image_provider') ?? 'openai');
       if ($imgProvider === 'comfyui') {
-        $hintParts[] = "If the user asks for a new image, call image_generate({prompt}). For ComfyUI generation: only pass steps/guidance/seed/width/height/batch_size if the user explicitly requested them. Do NOT pass size/quality/background/output_format for ComfyUI. If the user asks to modify an image, call image_edit and explicitly pass images:[...] using the exact img_m... refs from the AVAILABLE IMAGES inventory or [Image ref: ...] labels shown next to the intended source images. You choose the exact image(s) and their order from the user request; never rely on the backend to pick the latest image automatically. For ComfyUI image_edit, only pass steps/guidance/seed/width/height/batch_size/megapixels if the user explicitly requested them.";
+        $hintParts[] = "If the user asks for a new image, call image_generate({prompt}). For ComfyUI generation: only pass steps/guidance/seed/width/height/batch_size if the user explicitly requested them. Do NOT pass size/quality/background/output_format for ComfyUI.";
       } elseif ($imgProvider === 'sdcpp' || $imgProvider === 'stable-diffusion.cpp' || $imgProvider === 'stable_diffusion_cpp') {
         $hintParts[] = "If the user asks for an image, call image_generate. For stable-diffusion.cpp, if the user asks for image generation, call image_generate. You MUST pass explicit generation directives as structured args: 768x768 -> size:'768x768' plus width:768,height:768; '5 steps' -> steps:5; seed -> seed; CFG/guidance -> guidance or cfg_scale; batch/n -> batch_size or n; negative prompt -> negative_prompt. Do not leave these directives only in prompt.";
       } else {
         $hintParts[] = "If the user asks for a new image, call image_generate({prompt}).";
       }
+    }
+    if (!$enableImageGeneration && $imageEditConfiguredForRequest) {
+      $hintParts[] = 'Image editing is configured, but new-image generation is not configured. Do not invent a generation tool.';
+      if (!$enableImageEdit) $hintParts[] = 'There is no source image in this chat yet. Ask the user to upload one if editing is requested.';
+    }
+    if ($enableImageEdit) {
+      $hintParts[] = "If the user asks to modify an existing image, call image_edit (not image_generate) and explicitly pass images:[...] using the exact img_m... references from the AVAILABLE IMAGES inventory or [Image ref: ...] labels. Choose the intended images and their order from the request; never rely on the backend to pick the latest image automatically.";
+      if (llc_image_edit_provider($db, $u) === 'comfyui') $hintParts[] = "For ComfyUI image_edit, only pass steps/guidance/seed/width/height/batch_size/megapixels if explicitly requested.";
+      elseif (llc_image_edit_provider($db, $u) === 'sdcpp') $hintParts[] = "For stable-diffusion.cpp image_edit, use the exact source references; preserve source/model size unless the user requests dimensions. Only pass steps/seed/guidance/cfg_scale/strength/size/batch_size and other technical parameters if explicitly requested.";
+      else $hintParts[] = "For cloud image_edit, describe the requested changes in the prompt; do not pass ComfyUI-specific parameters.";
     }
     $toolHint = "Use tools when helpful. " . implode(' ', $hintParts) . " When you call tools, you may include one concise user-visible progress update in the assistant content alongside the tool calls. Only do this when it adds concrete information: say what you found, what you are checking next, or why the next action is needed. Keep it to one or two short sentences, avoid generic filler, and never expose hidden chain-of-thought or private deliberation. If a tool returns {ok:false}, you must show the exact error message to the user (do not replace it with vague statements).";
     $workMessages = llc_messages_single_front_system($oa, $toolHint);
@@ -16195,8 +15099,12 @@ $payload = array_merge([
       if ($upstreamStreamRequested) $p['stream_options'] = ['include_usage' => true];
       else unset($p['stream_options']);
       llc_apply_prompt_progress_options($p, $modelBackendType);
-      $p['tools'] = $tools;
-      $p['tool_choice'] = 'auto';
+      if ($tools) {
+        $p['tools'] = $tools;
+        $p['tool_choice'] = 'auto';
+      } else {
+        unset($p['tools'], $p['tool_choice']);
+      }
 
       try {
         if (llc_dbg_enabled()) {
@@ -16449,9 +15357,18 @@ $payload = array_merge([
         $supervisorCompletedThisRound = 0;
         foreach ($toolCalls as $toolIndex => $tc) {
           if (!is_array($tc)) continue;
+          $claudeToolDebug = llc_dbg_enabled() && llc_claude_is($conn);
+          $claudeToolMeta = $claudeToolDebug ? ['iter'=>$iter,'tool'=>(string)($tc['function']['name']??''),'tool_call_id'=>(string)($tc['id']??'')] : [];
           try {
             $activityIdOverride = trim((string)($turnToolActivityIds[$toolIndex] ?? ''));
-            $toolMessage = llc_execute_tool_call($db, $u, $tc, true, $documentState, $workMessages, $workspaceContext, $artifactContext, $activityIdOverride !== '' ? $activityIdOverride : null, $messages);
+            if ((($tc['function']['name']??'')==='video_generate' && !$enableVideo) || (($tc['function']['name']??'')==='video_from_image' && !$enableVideoFromImage) || (($tc['function']['name']??'')==='video_resume' && !$enableVideoResume)) {
+              if ($claudeToolDebug) llc_claude_debug('host_tool_blocked',$claudeToolMeta+['reason'=>'video_not_enabled']);
+              $toolMessage=['role'=>'tool','tool_call_id'=>(string)($tc['id']??''),'content'=>json_encode(['ok'=>false,'error'=>'Video generation is not enabled for this chat.'])];
+            } else {
+              if ($claudeToolDebug) llc_claude_debug('host_tool_dispatch',$claudeToolMeta);
+              $toolMessage = llc_execute_tool_call($db, $u, $tc, true, $documentState, $workMessages, $workspaceContext, $artifactContext, $activityIdOverride !== '' ? $activityIdOverride : null, $messages);
+              if ($claudeToolDebug) llc_claude_debug('host_tool_returned',$claudeToolMeta);
+            }
             // Document writes can contain thousands of tokens in the assistant's
             // tool-call arguments. Once the write succeeded, the document itself
             // is persistent state; carrying the full generated payload into the
@@ -16545,6 +15462,7 @@ $payload = array_merge([
               $supervisorCompletedThisRound++;
             }
           } catch (Throwable $e) {
+            if ($claudeToolDebug) llc_claude_debug('host_tool_error',$claudeToolMeta+['exception'=>get_class($e)]);
             llc_dbg_log('tool_exec_error', ['iter'=>$iter, 'error'=>$e->getMessage()]);
             llc_sse_error('Tool execution failed: ' . $e->getMessage());
             return;

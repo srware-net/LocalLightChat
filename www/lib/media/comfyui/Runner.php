@@ -16,6 +16,12 @@ final class Runner
      *
      * @return array{prompt_id:string,images:array<int,array{filename:string,subfolder:string,type:string}>}
      */
+    public static function runVideos(string $base, array $workflow, int $timeoutSec, callable $sendStatus, array $options = []): array
+    {
+        $options['media_type'] = 'video';
+        return self::runImages($base, $workflow, $timeoutSec, $sendStatus, 'Queueing ComfyUI video workflow…', 'Generating video…', $options);
+    }
+
     public static function runImages(
         string $base,
         array $workflow,
@@ -26,6 +32,7 @@ final class Runner
         array $options = []
     ): array {
         $timeoutSec = max(30, min(3600, $timeoutSec));
+        $video = ($options['media_type'] ?? 'image') === 'video';
         $sendStatus($queueLabel);
 
         $clientId = 'llc_' . bin2hex(random_bytes(12));
@@ -117,10 +124,11 @@ final class Runner
                         if ($candidate) {
                             $historyError = self::historyError($candidate, $workflow);
                             if ($historyError !== null) throw new \RuntimeException($historyError);
-                            if (isset($candidate['outputs']) && is_array($candidate['outputs']) && self::hasImages($candidate['outputs'])) {
+                            if (isset($candidate['outputs']) && is_array($candidate['outputs']) && ($video ? count(self::collectVideos($candidate['outputs'], $workflow)) > 0 : self::hasImages($candidate['outputs']))) {
                                 $entry = $candidate;
                                 break;
                             }
+                            if ($video && !empty($candidate['status']['completed'])) throw new \RuntimeException('ComfyUI execution completed without a saved MP4 or WebM video');
                         }
                     } catch (\RuntimeException $e) {
                         // Execution errors detected from history are terminal; HTTP
@@ -149,6 +157,7 @@ final class Runner
             throw new \RuntimeException('ComfyUI: timeout waiting for outputs (' . $timeoutSec . 's)');
         }
 
+        if ($video) return ['prompt_id'=>$promptId, 'videos'=>self::collectVideos($entry['outputs'], $workflow)];
         $images = self::collectImages($entry['outputs']);
         if (!$images) throw new \RuntimeException('ComfyUI: no images in outputs');
         return ['prompt_id'=>$promptId, 'images'=>$images];
@@ -310,6 +319,26 @@ final class Runner
         if (in_array($statusStr, ['error','failed'], true)) return 'ComfyUI execution failed';
         if (in_array($statusStr, ['cancelled','canceled','interrupted'], true)) return 'ComfyUI execution cancelled';
         return null;
+    }
+
+    public static function collectVideos(array $outputs, array $workflow): array
+    {
+        $videos = [];
+        foreach ($outputs as $id=>$nodeOut) {
+            if (!is_array($nodeOut) || ($workflow[$id]['class_type'] ?? '') !== 'SaveVideo') continue;
+            foreach (['videos','images','gifs'] as $key) {
+                foreach (is_array($nodeOut[$key] ?? null) ? $nodeOut[$key] : [] as $item) {
+                    if (!is_array($item)) continue;
+                    $filename = (string)($item['filename'] ?? '');
+                    $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+                    if (!in_array($ext, ['mp4','webm'], true) || basename($filename) !== $filename || str_contains($filename, '\\') || ($item['type'] ?? 'output') !== 'output') continue;
+                    $subfolder = (string)($item['subfolder'] ?? '');
+                    if (preg_match('~(?:^|[/\\\\])\.\.(?:$|[/\\\\])~', $subfolder)) continue;
+                    $videos[$subfolder . '/' . $filename] = ['filename'=>$filename,'subfolder'=>$subfolder,'type'=>'output'];
+                }
+            }
+        }
+        return array_values($videos);
     }
 
     private static function hasImages(array $outputs): bool

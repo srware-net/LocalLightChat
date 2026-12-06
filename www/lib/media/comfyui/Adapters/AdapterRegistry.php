@@ -12,6 +12,7 @@ final class AdapterRegistry
         // most one family adapter, then adds only the generic categories that
         // adapter did not explicitly claim.
         return [
+            new MiniMaxH3ImageAdapter(),
             new HiDreamO1Adapter(),
             new FireRedImageEditAdapter(),
             new MageFlowEditAdapter(),

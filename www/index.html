@@ -246,9 +246,12 @@
   <button class="webtools-item" data-action="image" type="button">
     <span class="wt-check" aria-hidden="true"></span>
     <div class="wt-text">
-      <div class="wt-title">Image generation</div>
+      <div class="wt-title">Image generation / editing</div>
       <div class="wt-sub">Image provider</div>
     </div>
+  </button>
+  <button class="webtools-item" data-action="video" type="button">
+    <span class="wt-check" aria-hidden="true"></span><div class="wt-text"><div class="wt-title">Video generation</div><div class="wt-sub">ComfyUI</div></div>
   </button>
   <div class="attach-sep"></div>
   <button class="webtools-item webtools-custom-trigger" data-action="code-workspace-toggle-menu" type="button" aria-expanded="false">
@@ -372,6 +375,23 @@
 <option value="max">Max</option>
 </select>
 <div class="hint">Reasoning/thinking compute. Supported levels depend on the selected model/provider. Default sends no override. OpenRouter is translated to its normalized reasoning.effort format.</div>
+</div>
+</div>
+<div class="param-row" data-name="service_tier">
+<div class="param-label">Service Tier (OpenAI / OpenRouter)</div>
+<div class="param-value"><span aria-pressed="false" class="status-chip" data-status-for="service_tier" role="button" tabindex="0">Default</span></div>
+<div class="param-reset"><button class="reset-param-btn invisible" data-reset="service_tier" disabled="">Reset</button></div>
+<div class="param-edit">
+<select id="param-service_tier">
+<option value="">Choose tier (no override)…</option>
+<option value="default">Standard (Default)</option>
+<option value="flex">Flex (Cheaper / Slower)</option>
+<option value="priority">Fast (Priority)</option>
+<option value="ultrafast">UltraFast (OpenRouter only)</option>
+<option value="auto">Auto (OpenAI only)</option>
+<option value="scale">Scale (OpenAI only)</option>
+</select>
+<div class="hint">Controls cost and speed. Sent only to OpenAI's official Chat Completions API or OpenRouter. Provider-specific options are omitted on other connections, as are all tiers on unsupported connections. UltraFast is not supported by OpenAI Chat Completions. Availability depends on model/account; routing may fall back at a different price or return an error. Reset sends no override; Standard explicitly requests the regular tier.</div>
 </div>
 </div>
 <div class="param-row" data-name="dynatemp_range">
@@ -754,6 +774,7 @@
 <button aria-controls="tab-search" aria-selected="false" class="nav-item" data-tab="search" role="tab">Search</button>
 <button aria-controls="tab-rag" aria-selected="false" class="nav-item" data-tab="rag" role="tab">RAG</button>
 <button aria-controls="tab-image" aria-selected="false" class="nav-item" data-tab="image" role="tab">Image</button>
+<button aria-controls="tab-video" aria-selected="false" class="nav-item" data-tab="video" role="tab">Video</button>
 <button aria-controls="tab-custom-tools" aria-selected="false" class="nav-item" data-tab="custom-tools" role="tab">Custom Tools</button>
 <button aria-controls="tab-mcp" aria-selected="false" class="nav-item" data-tab="mcp" role="tab">MCP</button>
 <button aria-controls="tab-voice" aria-selected="false" class="nav-item" data-tab="voice" role="tab">Voice</button>
@@ -806,7 +827,7 @@
     <div class="settings-group-separator" aria-hidden="true"></div>
     <div class="hint" id="general-superadmin-note" style="margin-top:8px; margin-bottom:14px;">Only superadmins can change these global limits.</div>
 
-    <div class="form-field" style="max-width:520px; margin-bottom:14px;">
+    <div class="form-field" style="max-width:520px; margin-bottom:8px;">
       <label style="display:flex; align-items:center; gap:10px; user-select:none;">
         <input id="setting-media-image-inline" type="checkbox" />
         <span>Store image uploads inline in the DB</span>
@@ -1081,7 +1102,10 @@
     <div class="form-field" style="max-width:520px; margin-bottom:14px;">
       <label for="setting-search-provider">Provider</label>
       <select id="setting-search-provider">
-        <option value="serper">serper.dev (Google Search API)</option>
+        <option value="freeserp" selected>FreeSerp (Free Tier)</option>
+        <option value="firecrawl">Firecrawl (Free Tier)</option>
+        <option value="purili">Purili (Free Tier)</option>
+        <option value="serper">serper.dev</option>
         <option value="brave">Brave Search API</option>
         <option value="exa">Exa.ai Search API</option>
         <option value="searchngx">SearXNG (Instance API)</option>
@@ -1092,7 +1116,25 @@
       </div>
     </div>
 
-    <div id="search-serper-fields">
+    <div id="search-freeserp-fields" class="hint" style="margin-bottom:14px;">
+      No account or API key required. Searches the FreeSerp Global web index. News requests use freshness-ranked web results. Please respect fair-use limits.
+    </div>
+
+    <div id="search-firecrawl-fields" class="hidden">
+      <div class="form-field" style="max-width:520px; margin-bottom:14px;">
+        <label for="setting-firecrawl-api-key">Firecrawl API Key (optional)</label>
+        <input id="setting-firecrawl-api-key" class="secret-input" type="text" autocomplete="off" spellcheck="false" placeholder="Leave empty for keyless access" />
+        <div class="hint" style="margin-top:8px;">
+          Keyless search is free with daily per-IP limits. If set, the key is stored server-side and sent as a Bearer token. Account credits and limits apply.
+        </div>
+      </div>
+    </div>
+
+    <div id="search-purili-fields" class="hint hidden" style="margin-bottom:14px;">
+      No account or API key required. News uses a cached preview API. Purili is intended for personal, non-commercial use.
+    </div>
+
+    <div id="search-serper-fields" class="hidden">
       <div class="form-field" style="max-width:520px; margin-bottom:14px;">
         <label for="setting-serper-api-key">Serper API Key</label>
         <input id="setting-serper-api-key" class="secret-input" type="text" autocomplete="off" spellcheck="false" placeholder="serper.dev API key" />
@@ -1193,12 +1235,12 @@
       <div class="form-field">
         <label for="setting-search-gl">gl</label>
         <input id="setting-search-gl" type="text" placeholder="de" />
-        <div class="hint">Geo/country (e.g. de, us, gb). Exa.ai requires a valid ISO country code.</div>
+        <div class="hint">Geo/country (e.g. de, us, gb). Exa.ai and Firecrawl use country codes. FreeSerp and Purili ignore gl.</div>
       </div>
       <div class="form-field">
         <label for="setting-search-hl">hl</label>
         <input id="setting-search-hl" type="text" placeholder="de" />
-        <div class="hint">Language (e.g. de, en). Exa.ai currently ignores hl.</div>
+        <div class="hint">Language (e.g. de, en). FreeSerp uses this as a language filter. Exa.ai, Firecrawl and Purili ignore hl.</div>
       </div>
       <div class="form-field">
         <label for="setting-search-num">num</label>
@@ -1283,10 +1325,10 @@
     <div class="form-field" style="max-width:520px; margin-bottom:14px;">
       <label style="display:flex; align-items:center; gap:10px; user-select:none;">
         <input id="setting-image-auto-enable" type="checkbox" />
-        <span>Activate image generation automatically</span>
+        <span>Activate image tools automatically</span>
       </label>
       <div class="hint" style="margin-top:8px;">
-        Enables <strong>Image generation</strong> by default for new chats. You can turn it off per chat anytime via the 🌐 button below.
+        Enables <strong>Image generation / editing</strong> by default for new chats. You can turn it off per chat anytime via the 🌐 button below.
       </div>
     </div>
 
@@ -1317,7 +1359,7 @@
         <option value="comfyui">ComfyUI</option>
       </select>
       <div class="hint" style="margin-top:8px;">
-        Choose which backend generates images. OpenAI uses <code>/v1/images/*</code>. OpenRouter uses <code>/chat/completions</code> with image output. stable-diffusion.cpp uses its OpenAI-compatible <code>/images/generations</code> endpoint. ComfyUI uses your own server (workflow JSON).
+        Choose which backend generates images. OpenAI uses <code>/v1/images/*</code>. OpenRouter uses its unified <code>/images</code> API. stable-diffusion.cpp uses its OpenAI-compatible <code>/images/generations</code> endpoint. ComfyUI uses your own server (workflow JSON).
       </div>
     </div>
 
@@ -1342,7 +1384,7 @@
       <label for="setting-image-model">OpenAI image model</label>
       <div style="display:flex; gap:8px; align-items:center;">
         <select id="setting-image-model" style="flex:1; min-width:0;">
-          <option value="gpt-image-2">gpt-image-2</option>
+          <option value="gpt-image-2.6-sunburst">gpt-image-2.6-sunburst</option>
         </select>
         <button id="setting-image-models-refresh" class="btn secondary" type="button">Refresh</button>
       </div>
@@ -1359,6 +1401,13 @@
           <option value="1024x1536">1024×1536</option>
           <option value="1792x1024">1792×1024</option>
           <option value="1024x1792">1024×1792</option>
+          <option value="1536x864">1536×864</option>
+          <option value="864x1536">864×1536</option>
+          <option value="2048x2048">2048×2048</option>
+          <option value="2048x1152">2048×1152</option>
+          <option value="1152x2048">1152×2048</option>
+          <option value="3840x2160">3840×2160</option>
+          <option value="2160x3840">2160×3840</option>
           <option value="512x512">512×512</option>
           <option value="256x256">256×256</option>
         </select>
@@ -1367,12 +1416,15 @@
         <label for="setting-image-quality">Default quality</label>
         <select id="setting-image-quality">
           <option value="auto">auto</option>
+          <option value="max">max</option>
+          <option value="xhigh">xhigh</option>
           <option value="high">high</option>
           <option value="medium">medium</option>
           <option value="low">low</option>
           <option value="hd">hd</option>
           <option value="standard">standard</option>
         </select>
+        <div class="hint">xhigh / max: GPT Image 2.5/2.6 Sunburst and Flare. Older sizes/qualities are for compatible servers.</div>
       </div>
     </div>
 
@@ -1404,7 +1456,7 @@
   <div class="form-field" style="max-width:520px; margin-bottom:14px;">
     <label for="setting-image-openrouter-base-url">OpenRouter Base URL</label>
     <input id="setting-image-openrouter-base-url" type="url" placeholder="https://openrouter.ai/api/v1" />
-    <div class="hint" style="margin-top:8px;">Standard: <code>https://openrouter.ai/api/v1</code>. Models are loaded from <code>/models?output_modalities=image</code>.</div>
+    <div class="hint" style="margin-top:8px;">Standard: <code>https://openrouter.ai/api/v1</code>. Models are loaded from <code>/images/models</code>.</div>
   </div>
 
   <div class="form-field" style="max-width:520px; margin-bottom:14px;">
@@ -1421,7 +1473,7 @@
       </select>
       <button id="setting-image-openrouter-models-refresh" class="btn secondary" type="button">Refresh</button>
     </div>
-    <div id="setting-image-openrouter-models-status" class="hint" style="margin-top:8px;">Only image-output models are shown when OpenRouter returns modality metadata.</div>
+    <div id="setting-image-openrouter-models-status" class="hint" style="margin-top:8px;">Only models from the dedicated Image API that support generation are listed.</div>
   </div>
 </div>
 
@@ -1578,7 +1630,117 @@
 </div>
 
 <div id="image-editing-settings" class="image-mode-panel hidden" role="tabpanel" aria-labelledby="setting-image-mode-editing">
-  <div class="hint" style="margin-bottom:14px; max-width:760px;">Image editing is currently implemented for <strong>ComfyUI</strong> only. The <code>image_edit</code> tool becomes available to the AI only when a valid edit profile is configured here.</div>
+  <div class="hint" style="margin-bottom:14px; max-width:760px;">Choose an editing provider independently of image generation. The AI uses <code>image_edit</code> with the selected source images from the chat.</div>
+  <div class="form-field" style="max-width:520px; margin-bottom:14px;">
+    <label for="setting-image-edit-provider">Editing provider</label>
+    <select id="setting-image-edit-provider">
+      <option value="comfyui">ComfyUI</option>
+      <option value="openai">OpenAI API</option>
+      <option value="openrouter">OpenRouter</option>
+      <option value="sdcpp">stable-diffusion.cpp</option>
+    </select>
+  </div>
+  <div id="image-edit-openai-fields" class="hidden">
+    <div class="form-field" style="max-width:520px; margin-bottom:14px;">
+      <label for="setting-image-edit-openai-base-url">OpenAI Base URL</label>
+      <input id="setting-image-edit-openai-base-url" type="url" placeholder="https://api.openai.com/v1" />
+    </div>
+    <div class="form-field" style="max-width:520px; margin-bottom:14px;">
+      <label for="setting-image-edit-openai-api-key">OpenAI API Key</label>
+      <input id="setting-image-edit-openai-api-key" class="secret-input" type="text" autocomplete="off" spellcheck="false" placeholder="OpenAI API key" />
+      <div class="hint" style="margin-top:8px;">Base URL and API key are shared with OpenAI image generation. The editing model is independent.</div>
+    </div>
+    <div class="form-field" style="max-width:720px; margin-bottom:14px;">
+      <label for="setting-image-edit-openai-model">OpenAI editing model</label>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <select id="setting-image-edit-openai-model" style="flex:1; min-width:0;"><option value="gpt-image-2.6-sunburst">gpt-image-2.6-sunburst</option></select>
+        <button id="setting-image-edit-openai-models-refresh" class="btn secondary" type="button">Refresh</button>
+      </div>
+      <div id="setting-image-edit-openai-models-status" class="hint" style="margin-top:8px;">Models are loaded from /models.</div>
+      <div class="hint" style="margin-top:8px;">Selected source images are sent to the configured OpenAI Images API (/images/edits). Editing uses automatic size and quality unless explicitly requested, with PNG output by default.</div>
+    </div>
+  </div>
+  <div id="image-edit-openrouter-fields" class="hidden">
+    <div class="form-field" style="max-width:520px; margin-bottom:14px;">
+      <label for="setting-image-edit-openrouter-base-url">OpenRouter Base URL</label>
+      <input id="setting-image-edit-openrouter-base-url" type="url" placeholder="https://openrouter.ai/api/v1" />
+    </div>
+    <div class="form-field" style="max-width:520px; margin-bottom:14px;">
+      <label for="setting-image-edit-openrouter-api-key">OpenRouter API Key</label>
+      <input id="setting-image-edit-openrouter-api-key" class="secret-input" type="text" autocomplete="off" spellcheck="false" placeholder="OpenRouter API key" />
+      <div class="hint" style="margin-top:8px;">The Base URL and API key are shared with OpenRouter image generation. The editing model is independent.</div>
+    </div>
+    <div class="form-field" style="max-width:720px; margin-bottom:14px;">
+      <label for="setting-image-edit-openrouter-model">OpenRouter editing model</label>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <select id="setting-image-edit-openrouter-model" style="flex:1; min-width:0;"><option value="google/gemini-3-pro-image-preview">google/gemini-3-pro-image-preview</option></select>
+        <button id="setting-image-edit-openrouter-models-refresh" class="btn secondary" type="button">Refresh</button>
+      </div>
+      <div id="setting-image-edit-openrouter-models-status" class="hint" style="margin-top:8px;">Models must support reference images through the dedicated Image API. Selected source images are sent to OpenRouter.</div>
+    </div>
+  </div>
+  <div id="image-edit-sdcpp-fields" class="hidden">
+    <div class="form-field" style="max-width:520px; margin-bottom:14px;">
+      <label for="setting-image-edit-sdcpp-base-url">stable-diffusion.cpp Base URL</label>
+      <input id="setting-image-edit-sdcpp-base-url" type="url" placeholder="http://127.0.0.1:1234/v1" />
+      <div class="hint" style="margin-top:8px;">OpenAI-compatible endpoint as seen from the PHP backend. Default sd-server port is usually <code>1234</code>. You may enter either <code>http://host:1234</code> or <code>http://host:1234/v1</code>; requests go to <code>/v1/images/edits</code>. Leave empty to use the generation server and its API key. Use a server with an editing-capable model.</div>
+    </div>
+
+    <div class="form-field" style="max-width:520px; margin-bottom:14px;">
+      <label for="setting-image-edit-sdcpp-api-key">API Key (optional)</label>
+      <input id="setting-image-edit-sdcpp-api-key" class="secret-input" type="text" autocomplete="off" spellcheck="false" placeholder="leave empty for local server" />
+      <div class="hint" style="margin-top:8px;">Only used with a separate editing Base URL. Local sd-server usually does not require this.</div>
+    </div>
+
+    <div class="form-field" style="max-width:720px; margin-bottom:14px;">
+      <label for="setting-image-edit-sdcpp-model">Model</label>
+      <input id="setting-image-edit-sdcpp-model" type="text" placeholder="sd-cpp-local" />
+      <div class="hint">Model label for saved images. The actual model is loaded by sd-server.</div>
+    </div>
+
+    <div class="form-field" style="max-width:720px; margin-bottom:14px;">
+      <label for="setting-image-edit-sdcpp-negative-prompt">Default negative prompt</label>
+      <textarea id="setting-image-edit-sdcpp-negative-prompt" rows="3" spellcheck="false" placeholder="What should be excluded?"></textarea>
+    </div>
+
+    <div class="form-grid" style="max-width:720px;">
+      <div class="form-field"><label for="setting-image-edit-sdcpp-width">Default width</label><input id="setting-image-edit-sdcpp-width" type="number" placeholder="512" /></div>
+      <div class="form-field"><label for="setting-image-edit-sdcpp-height">Default height</label><input id="setting-image-edit-sdcpp-height" type="number" placeholder="512" /></div>
+      <div class="form-field"><label for="setting-image-edit-sdcpp-batch">Default batch count</label><input id="setting-image-edit-sdcpp-batch" type="number" placeholder="1" /></div>
+    </div>
+
+    <div class="form-grid" style="max-width:720px; margin-top:14px;">
+      <div class="form-field"><label for="setting-image-edit-sdcpp-seed">Default seed</label><input id="setting-image-edit-sdcpp-seed" type="number" placeholder="-1" /><div class="hint">-1 = random; stable-diffusion.cpp default is often 42.</div></div>
+      <div class="form-field"><label for="setting-image-edit-sdcpp-steps">Default steps</label><input id="setting-image-edit-sdcpp-steps" type="number" placeholder="20" /></div>
+      <div class="form-field"><label for="setting-image-edit-sdcpp-cfg-scale">CFG scale</label><input id="setting-image-edit-sdcpp-cfg-scale" type="number" step="0.1" placeholder="7" /></div>
+    </div>
+
+    <div class="form-grid" style="max-width:720px; margin-top:14px;">
+      <div class="form-field"><label for="setting-image-edit-sdcpp-guidance">Distilled guidance</label><input id="setting-image-edit-sdcpp-guidance" type="number" step="0.1" placeholder="3.5" /></div>
+      <div class="form-field"><label for="setting-image-edit-sdcpp-sampling-method">Sampling method</label><input id="setting-image-edit-sdcpp-sampling-method" type="text" placeholder="blank = model default, e.g. euler" /></div>
+      <div class="form-field"><label for="setting-image-edit-sdcpp-scheduler">Scheduler</label><input id="setting-image-edit-sdcpp-scheduler" type="text" placeholder="blank = model default" /></div>
+    </div>
+
+    <div class="form-grid" style="max-width:720px; margin-top:14px;">
+      <div class="form-field"><label for="setting-image-edit-sdcpp-flow-shift">Flow shift</label><input id="setting-image-edit-sdcpp-flow-shift" type="number" step="0.1" placeholder="blank = default" /></div>
+      <div class="form-field"><label for="setting-image-edit-sdcpp-timeout">Max wait (seconds)</label><input id="setting-image-edit-sdcpp-timeout" type="number" placeholder="900" /></div>
+    </div>
+
+    <div class="form-field" style="max-width:720px; margin-top:14px;">
+      <label style="display:flex; align-items:center; gap:10px; cursor:pointer;">
+        <input id="setting-image-edit-sdcpp-auto-vae-tiling-768" type="checkbox" />
+        <span>Enable memory-saving tiling automatically from 768 px</span>
+      </label>
+      <div class="hint" style="margin-top:8px;">Recommended for larger images to reduce VRAM usage. May slow down editing slightly.</div>
+    </div>
+
+    <div class="form-field" style="max-width:720px; margin-top:14px;">
+      <label for="setting-image-edit-sdcpp-extra-args">Extra sd.cpp args</label>
+      <input id="setting-image-edit-sdcpp-extra-args" type="text" spellcheck="false" placeholder="e.g. --vae-tiling --clip-skip -1" />
+      <div class="hint" style="margin-top:8px;">Native JSON is merged into <code>sd_cpp_extra_args</code>. Raw CLI-style text follows the same prompt fallback as generation; JSON is recommended.</div>
+    </div>
+  </div>
+  <div id="image-edit-comfyui-fields">
 
   <div class="form-field" style="max-width:720px; margin-bottom:14px;">
     <label for="setting-image-edit-comfyui-profile">ComfyUI edit profile / workflow</label>
@@ -1664,9 +1826,150 @@
     </label>
     <div class="hint" style="margin-top:8px;">Off: keep the workflow values unless the user explicitly overrides them. On: inject this profile's defaults into the workflow.</div>
   </div>
+  </div>
 </div>
 </section>
 
+
+<section class="tab-panel" data-panel="video" id="tab-video" role="tabpanel">
+  <div class="about-wrap">
+    <h3>Video</h3>
+    <div class="form-field" style="max-width:520px; margin-bottom:14px;">
+      <label style="display:flex; align-items:center; gap:10px; user-select:none;">
+        <input id="setting-video-auto-enable" type="checkbox" />
+        <span>Activate video tools automatically</span>
+      </label>
+      <div class="hint" style="margin-top:8px;">
+        Enables <strong>Video generation</strong> (text-to-video / image-to-video) by default for new chats when configured. You can turn it off per chat anytime via the 🌐 button below.
+      </div>
+      <div class="hint" id="video-auto-enable-status" role="status" aria-live="polite"></div>
+    </div>
+    <div class="image-mode-tabs" id="video-settings-mode-tabs" role="group" aria-label="Video settings mode" style="margin-top:10px;">
+      <button id="video-mode-t2v" class="image-mode-tab active" type="button" aria-pressed="true">Text to Video</button>
+      <button id="video-mode-i2v" class="image-mode-tab" type="button" aria-pressed="false">Image to Video</button>
+    </div>
+    <div class="hint hidden" id="video-inherit-note">These video settings are managed globally for this user.</div>
+    <div class="form-field" style="max-width:720px; margin-top:14px;">
+      <label for="setting-video-provider">Provider</label>
+      <select id="setting-video-provider"><option value="comfyui">ComfyUI</option><option value="openrouter">OpenRouter Video API</option><option value="sdcpp">stable-diffusion.cpp</option></select>
+      <div class="hint" id="video-mode-hint">Text-to-video with ComfyUI. Enable Video generation in the chat tools menu when needed.</div>
+    </div>
+    <div id="video-openrouter-settings" class="hidden">
+      <div class="form-field" style="max-width:720px; margin-bottom:14px;">
+        <label for="setting-video-or-key">OpenRouter Video API key</label>
+        <input id="setting-video-or-key" type="password" autocomplete="off" placeholder="sk-or-v1-..." />
+        <div class="hint">Shared by Text to Video and Image to Video. Video generation uses the official OpenRouter API.</div>
+      </div>
+      <div class="form-field" style="max-width:720px; margin-bottom:14px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><label for="setting-video-or-model" style="margin:0;">Model</label><button class="btn btn-ghost" type="button" id="video-or-refresh">Refresh models</button></div>
+        <select id="setting-video-or-model"><option value="">Select a video model</option></select>
+        <div class="hint" id="video-or-catalog-status" role="status" aria-live="polite"></div>
+      </div>
+      <div class="form-grid" style="max-width:720px;">
+        <div class="form-field"><label for="setting-video-or-duration">Default duration (seconds)</label><select id="setting-video-or-duration"><option value="">Model default</option></select></div>
+        <div class="form-field"><label for="setting-video-or-resolution">Default resolution</label><select id="setting-video-or-resolution"><option value="">Model default</option></select></div>
+        <div class="form-field"><label for="setting-video-or-aspect_ratio">Default aspect ratio</label><select id="setting-video-or-aspect_ratio"><option value="">Model default</option></select></div>
+      </div>
+      <div class="form-grid" style="max-width:720px; margin-top:14px;">
+        <div class="form-field"><label for="setting-video-or-size">Exact size (optional)</label><select id="setting-video-or-size"><option value="">Model default</option></select><div class="hint">Alternative to resolution and aspect ratio.</div></div>
+        <div class="form-field"><label for="setting-video-or-seed">Seed</label><input id="setting-video-or-seed" type="number" min="0" step="1" placeholder="Model default" /></div>
+        <div class="form-field"><label for="setting-video-or-audio">Audio</label><select id="setting-video-or-audio"><option value="">Model default</option><option value="true">Generate audio</option><option value="false">Request silent video</option></select></div>
+      </div>
+      <div id="video-or-frame-field" class="form-field hidden" style="max-width:720px; margin-top:14px;">
+        <label for="setting-video-or-frame">Frame mode</label><select id="setting-video-or-frame"><option value="first">First frame</option><option value="both">First and last frame</option></select>
+        <div class="hint">Use uploaded or previously generated chat images. Images are sent to OpenRouter.</div>
+      </div>
+      <div class="form-field" style="max-width:720px; margin-top:14px;"><label for="setting-video-or-timeout">Max wait (seconds)</label><input id="setting-video-or-timeout" type="number" min="30" max="3600" step="1" value="1800" /></div>
+      <div class="hint" id="video-or-pricing" style="margin-top:8px;"></div>
+      <div class="hint" style="margin-top:8px;">Video generation is billed by OpenRouter. Stopping the chat stops local polling, not necessarily the remote job. Use the job ID below to recover an existing job without starting another.</div>
+    </div>
+    <div id="video-sdcpp-settings" class="hidden" style="max-width:720px;">
+      <div class="form-field"><label for="setting-video-sd-base_url">stable-diffusion.cpp server URL</label><input id="setting-video-sd-base_url" type="url" placeholder="http://127.0.0.1:1234" /><div class="hint">Use a recent sd-server with the native /sdcpp/v1/vid_gen API and a configured video model. A /v1 or /sdcpp/v1 suffix is accepted. Settings are independent for each video mode.</div></div>
+      <div class="form-field"><label for="setting-video-sd-api_key">API key (optional)</label><input id="setting-video-sd-api_key" type="password" autocomplete="off" placeholder="Leave empty for local server" /></div>
+      <div class="form-field"><label for="setting-video-sd-negative_prompt">Default negative prompt</label><textarea id="setting-video-sd-negative_prompt" rows="3" placeholder="Server default"></textarea></div>
+      <div class="form-grid">
+        <div class="form-field"><label for="setting-video-sd-width">Width</label><input id="setting-video-sd-width" type="number" min="64" max="4096" step="1" placeholder="Server default" /></div>
+        <div class="form-field"><label for="setting-video-sd-height">Height</label><input id="setting-video-sd-height" type="number" min="64" max="4096" step="1" placeholder="Server default" /></div>
+        <div class="form-field"><label for="setting-video-sd-video_frames">Frame count</label><input id="setting-video-sd-video_frames" type="number" min="1" max="4096" step="1" placeholder="Server default" /></div>
+        <div class="form-field"><label for="setting-video-sd-fps">FPS</label><input id="setting-video-sd-fps" type="number" min="1" max="240" step="1" placeholder="Server default" /></div>
+        <div class="form-field"><label for="setting-video-sd-seed">Seed (-1 = random)</label><input id="setting-video-sd-seed" type="number" min="-1" step="1" placeholder="Server default" /></div>
+        <div class="form-field"><label for="setting-video-sd-steps">Sampling steps</label><input id="setting-video-sd-steps" type="number" min="1" max="1000" step="1" placeholder="Server default" /></div>
+        <div class="form-field"><label for="setting-video-sd-cfg_scale">CFG scale</label><input id="setting-video-sd-cfg_scale" type="number" min="0" max="1000" step="0.01" placeholder="Server default" /></div>
+        <div class="form-field"><label for="setting-video-sd-guidance">Distilled guidance</label><input id="setting-video-sd-guidance" type="number" min="0" max="1000" step="0.01" placeholder="Server default" /></div>
+        <div class="form-field"><label for="setting-video-sd-flow_shift">Flow shift</label><input id="setting-video-sd-flow_shift" type="number" min="0" max="1000" step="0.01" placeholder="Server default" /></div>
+        <div class="form-field"><label for="setting-video-sd-high_noise_steps">High-noise steps (-1 = auto)</label><input id="setting-video-sd-high_noise_steps" type="number" min="-1" max="1000" step="1" placeholder="Server default" /></div>
+        <div class="form-field"><label for="setting-video-sd-moe_boundary">MoE boundary</label><input id="setting-video-sd-moe_boundary" type="number" min="0" max="1" step="0.001" placeholder="Server default" /></div>
+        <div class="form-field"><label for="setting-video-sd-sampling_method">Sampling method</label><input id="setting-video-sd-sampling_method" type="text" placeholder="Server default" /></div>
+        <div class="form-field"><label for="setting-video-sd-scheduler">Scheduler</label><input id="setting-video-sd-scheduler" type="text" placeholder="Server default" /></div>
+        <div class="form-field"><label for="setting-video-sd-vae_tiling">VAE tiling</label><select id="setting-video-sd-vae_tiling"><option value="">Server default</option><option value="true">Enabled</option><option value="false">Disabled</option></select></div>
+        <div class="form-field"><label for="setting-video-sd-temporal_tiling">Temporal VAE tiling</label><select id="setting-video-sd-temporal_tiling"><option value="">Server default</option><option value="true">Enabled</option><option value="false">Disabled</option></select></div>
+        <div class="form-field"><label for="setting-video-sd-output_format">Video format</label><select id="setting-video-sd-output_format"><option value="auto">Automatic (MP4 preferred)</option><option value="mp4">MP4 (FFmpeg)</option><option value="webm">WebM</option></select></div>
+        <div class="form-field"><label for="setting-video-sd-timeout">Max wait (seconds)</label><input id="setting-video-sd-timeout" type="number" min="30" max="14400" step="1" value="1800" /></div>
+      </div>
+      <div id="video-sd-frame-field" class="form-field hidden"><label for="setting-video-sd-frame_mode">Frame mode</label><select id="setting-video-sd-frame_mode"><option value="first">First frame</option><option value="both">First and last frame</option></select><div class="hint">Select first and last only for a compatible model. Source images are taken from the chat.</div></div>
+      <div class="hint">Blank parameters use the server/model defaults. Frame alignment and audio depend on the loaded model. Stopping the chat or timing out requests remote cancellation (best effort).</div>
+    </div>
+    <div id="video-comfyui-settings">
+    <div class="form-field" style="max-width:720px; margin-bottom:14px;">
+      <label for="setting-video-profile" id="video-profile-label">ComfyUI text-to-video profile / workflow</label>
+      <div style="display:flex; flex-direction:column; gap:10px;">
+        <select id="setting-video-profile" style="width:100%; min-width:0;"></select>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <button class="btn secondary" type="button" id="video-profile-new">New</button>
+          <button class="btn btn-ghost" type="button" id="video-profile-duplicate">Duplicate</button>
+          <button class="btn btn-ghost" type="button" id="video-profile-rename">Rename</button>
+          <button class="btn btn-ghost" type="button" id="video-profile-delete">Delete</button>
+        </div>
+      </div>
+      <div class="hint" style="margin-top:8px;">Each profile has its own server URL, workflow, bindings and defaults.</div>
+    </div>
+    <div class="form-field" style="max-width:720px; margin-bottom:14px;">
+      <label for="setting-video-url">ComfyUI server URL</label>
+      <input id="setting-video-url" type="url" placeholder="http://127.0.0.1:8188" />
+      <div class="hint">The URL must be reachable from the PrivateWebChat PHP server.</div>
+    </div>
+    <div class="form-field" style="max-width:720px; margin-bottom:14px;">
+      <label for="setting-video-workflow">Workflow JSON (Template)</label>
+      <textarea id="setting-video-workflow" rows="10" spellcheck="false" placeholder="Paste ComfyUI video workflow JSON here..."></textarea>
+      <div class="hint" style="margin-top:8px;">Paste the JSON you get from ComfyUI UI → File → Export (API).</div>
+    </div>
+    <div class="form-field" style="max-width:720px; margin-bottom:14px;">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+        <label for="setting-video-bindings" style="margin:0;">Bindings JSON</label>
+        <button class="btn btn-ghost" type="button" id="video-autodetect">Auto-detect</button>
+      </div>
+      <textarea id="setting-video-bindings" rows="8" spellcheck="false" placeholder='[{"param":"prompt","selector":{"class_type":"PrimitiveStringMultiline","meta_title_contains":"Prompt"},"path":"inputs.value","cast":"string"}]'></textarea>
+      <div class="hint" style="margin-top:8px;">Bindings define <em>where</em> values land in your JSON. Leave empty for automatic analysis, or use Auto-detect and edit the bindings manually.</div>
+      <div id="video-profile-summary" class="hint" role="status" aria-live="polite" style="margin-top:8px;"></div>
+    </div>
+    <div class="form-grid" style="max-width:720px;">
+      <div class="form-field"><label for="setting-video-seed">Default seed</label><input id="setting-video-seed" type="number" min="-1" step="1" placeholder="-1" /><div class="hint">-1 = random</div></div>
+      <div class="form-field"><label for="setting-video-duration">Default duration (seconds)</label><input id="setting-video-duration" type="number" min="1" max="60" step="1" placeholder="Workflow value" /></div>
+      <div class="form-field"><label for="setting-video-fps">Default frame rate (FPS)</label><input id="setting-video-fps" type="number" min="1" max="60" step="1" placeholder="Workflow value" /></div>
+    </div>
+    <div class="form-grid" style="max-width:720px; margin-top:14px;">
+      <div class="form-field"><label for="setting-video-ratio">Default aspect ratio</label><select id="setting-video-ratio"><option value="">Workflow value</option><option>1:1</option><option>4:3</option><option>3:2</option><option>16:9</option><option>3:4</option><option>2:3</option><option>9:16</option></select></div>
+      <div class="form-field"><label for="setting-video-mp">Default megapixels</label><input id="setting-video-mp" type="number" min="0.1" max="8" step="any" placeholder="Workflow value" /></div>
+    </div>
+    <div class="form-grid" style="max-width:720px; margin-top:14px;">
+      <div class="form-field"><label for="setting-video-width">Default width</label><input id="setting-video-width" type="number" min="128" max="4096" step="1" placeholder="Workflow value" /></div>
+      <div class="form-field"><label for="setting-video-height">Default height</label><input id="setting-video-height" type="number" min="128" max="4096" step="1" placeholder="Workflow value" /></div>
+      <div class="form-field"><label for="setting-video-timeout">Timeout (seconds)</label><input id="setting-video-timeout" type="number" min="30" max="3600" step="1" value="1800" /></div>
+    </div>
+    <div class="hint" id="video-frame-summary" style="margin-top:8px;"></div>
+    <div class="form-field" style="max-width:720px; margin-top:14px;">
+      <label class="switch-row"><input id="setting-video-apply-defaults" type="checkbox" /><span>Defaults override workflow values</span></label>
+      <div class="hint" style="margin-top:8px;">Off: preserve workflow values unless explicitly requested (the seed is randomized when bound). On: inject the non-empty, bound defaults above. Use either width/height or aspect ratio/megapixels.</div>
+    </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:12px;margin-top:16px;flex-wrap:wrap;"><button class="btn secondary" id="video-settings-save" type="button">Save video settings</button><span id="video-settings-status" class="hint" role="status" aria-live="polite"></span></div>
+    <div id="video-or-job-panel" class="hidden" style="max-width:720px; margin-top:18px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><strong>Recent OpenRouter jobs</strong><button class="btn btn-ghost" type="button" id="video-or-jobs-refresh">Refresh jobs</button></div>
+      <div class="hint" style="margin-top:8px;">To retrieve a job, enable Video in a chat and ask: “Resume OpenRouter video job &lt;job ID&gt;”.</div>
+      <div id="video-or-jobs" class="hint" style="margin-top:8px;overflow-wrap:anywhere;white-space:pre-wrap;"></div>
+    </div>
+  </div>
+</section>
 
 <!-- Custom Tools -->
 <section class="tab-panel" data-panel="custom-tools" id="tab-custom-tools" role="tabpanel">
@@ -2134,7 +2437,7 @@
 <p>LocalLightChat - the high performance chat frontend.</p>
 <p><strong>Project URL:</strong> <a href="https://www.locallightai.com/llc/" target="_blank" rel="noopener">https://www.locallightai.com/llc/</a></p>
 <ul class="about-list">
-<li><strong>Version:</strong> 1.1.0</li>
+<li><strong>Version:</strong> 1.2.0</li>
 <li><strong>License:</strong> Apache License 2.0</li>
 <li><strong>Third-Party Notices:</strong> <a href="https://www.locallightai.com/llc/3rdparty.txt" target="_blank" rel="noopener">Tools & Licenses</a></li>
 <li><strong>Author:</strong> <a href="https://www.srware.net/en/" target="_blank" rel="noopener">SRWare</a></li>
@@ -2404,5 +2707,5 @@
   </div>
 </div>
 
-<script defer="" src="assets/js/app.js?v=90" type="module"></script></body>
+<script defer="" src="assets/js/app.js?v=119" type="module"></script></body>
 </html>

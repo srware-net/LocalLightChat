@@ -1,4 +1,7 @@
 import { highlightCode, languageInfo, clearHighlights, paintHighlights, reuseHighlightedCodes, renderHighlightedStream, forgetHighlightedStream } from './highlight.js?v=3';
+import { initMermaid } from './mermaid.js?v=6';
+import { initMathML } from './mathml.js?v=2';
+import { initMarkdown } from './markdown.js?v=2';
 
 document.addEventListener('DOMContentLoaded', () => {
   const $  = (s, c=document) => c.querySelector(s);
@@ -27,597 +30,13 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
 
-  // ---------- MathML feature detection (for CSS fallbacks)
-  // If the browser can't layout MathML, we add a class so CSS can draw boxed fallbacks.
-  const _hasMathML = (()=>{
-    try{
-      const ns = 'http://www.w3.org/1998/Math/MathML';
-      const m = document.createElementNS(ns, 'math');
-      m.innerHTML = '<mrow><mi>x</mi><mn>2</mn></mrow>';
-      m.style.position = 'absolute';
-      m.style.visibility = 'hidden';
-      m.style.fontSize = '32px';
-      document.body.appendChild(m);
-      const ok = m.getBoundingClientRect().height > 0 && m.getBoundingClientRect().width > 0;
-      m.remove();
-      return ok;
-    }catch(e){
-      return false;
-    }
-  })();
-  if (!_hasMathML) document.documentElement.classList.add('no-mathml');
-
-  // Some engines can layout basic MathML but don't support <menclose> (used for \boxed).
-  // Detect that specifically so we can enable a CSS fallback without double-boxing.
-  const _hasMenclose = (()=>{
-    if (!_hasMathML) return false;
-    try{
-      const ns = 'http://www.w3.org/1998/Math/MathML';
-      const mBox = document.createElementNS(ns, 'math');
-      const mPlain = document.createElementNS(ns, 'math');
-      mBox.innerHTML = '<menclose notation="box"><mi>x</mi></menclose>';
-      mPlain.innerHTML = '<mi>x</mi>';
-
-      for (const el of [mBox, mPlain]){
-        el.style.position = 'absolute';
-        el.style.visibility = 'hidden';
-        el.style.fontSize = '32px';
-        el.style.left = '-9999px';
-        el.style.top = '-9999px';
-      }
-      document.body.appendChild(mBox);
-      document.body.appendChild(mPlain);
-      const b1 = mBox.getBoundingClientRect();
-      const b2 = mPlain.getBoundingClientRect();
-      mBox.remove();
-      mPlain.remove();
-
-      // If <menclose> works, it should add noticeable extra size compared to plain <mi>.
-      // Use a small threshold to avoid false positives.
-      return (b1.width - b2.width) > 1.5 && (b1.height - b2.height) > 1.5;
-    }catch(e){
-      return false;
-    }
-  })();
-  if (_hasMathML && !_hasMenclose) document.documentElement.classList.add('no-menclose');
-
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
-// ---------- MathML rendering (no external libs) ----------
-// This is a pragmatic TeX → MathML converter for the subset we actually use in chat.
-// Supported (best-effort): \frac, \sqrt (incl. \sqrt[n]{x}), ^, _, \sum, \prod, \int,
-// \begin{matrix|pmatrix|bmatrix|vmatrix|Vmatrix} ... \end{...}, greek letters, and basic operators.
-const _mathmlCache = new Map();
-
-const _escXml = (s)=> String(s ?? '').replace(/[&<>]/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[m]));
-const _mml = (tag, attrs, children)=>{
-  const a = attrs
-    ? Object.entries(attrs)
-        .filter(([,v])=> v !== null && v !== undefined && v !== '')
-        .map(([k,v])=>` ${k}="${String(v).replace(/"/g,'&quot;')}"`).join('')
-    : '';
-  return `<${tag}${a}>${children ?? ''}</${tag}>`;
-};
-
-const _TEX_SYMBOLS = {
-  // Greek + common symbols
-  alpha:'α', beta:'β', gamma:'γ', delta:'δ', epsilon:'ϵ', varepsilon:'ε', zeta:'ζ', eta:'η', theta:'θ', vartheta:'ϑ',
-  iota:'ι', kappa:'κ', lambda:'λ', mu:'μ', nu:'ν', xi:'ξ', pi:'π', varpi:'ϖ', rho:'ρ', varrho:'ϱ', sigma:'σ', varsigma:'ς',
-  tau:'τ', upsilon:'υ', phi:'φ', varphi:'ϕ', chi:'χ', psi:'ψ', omega:'ω',
-  Gamma:'Γ', Delta:'Δ', Theta:'Θ', Lambda:'Λ', Xi:'Ξ', Pi:'Π', Sigma:'Σ', Upsilon:'Υ', Phi:'Φ', Psi:'Ψ', Omega:'Ω',
-  // operators / relations
-  cdot:'·', times:'×', pm:'±', leq:'≤', geq:'≥', neq:'≠', approx:'≈', infty:'∞',
-
-  // arrows. Keep common TeX aliases together so equivalent commands never
-  // fall through to the generic "unknown command = identifier" fallback.
-  to:'→', rightarrow:'→', longrightarrow:'⟶', xrarr:'⟶',
-  leftarrow:'←', longleftarrow:'⟵',
-  leftrightarrow:'↔', longleftrightarrow:'⟷',
-  Rightarrow:'⇒', Longrightarrow:'⟹',
-  Leftarrow:'⇐', Longleftarrow:'⟸',
-  Leftrightarrow:'⇔', Longleftrightarrow:'⟺',
-  mapsto:'↦', longmapsto:'⟼',
-  hookrightarrow:'↪', hookleftarrow:'↩',
-  uparrow:'↑', downarrow:'↓', updownarrow:'↕',
-  Uparrow:'⇑', Downarrow:'⇓', Updownarrow:'⇕',
-  nearrow:'↗', searrow:'↘', swarrow:'↙', nwarrow:'↖'
-};
-
-// Commands that should be rendered as <mo> operators/relations (spacing matters)
-const _TEX_OPS = new Set([
-  'cdot','cdotp','times','pm','mp','div',
-  'leq','geq','neq','approx','sim','equiv',
-  'to','rightarrow','longrightarrow','xrarr',
-  'leftarrow','longleftarrow','leftrightarrow','longleftrightarrow',
-  'Rightarrow','Longrightarrow','Leftarrow','Longleftarrow','Leftrightarrow','Longleftrightarrow',
-  'mapsto','longmapsto','hookrightarrow','hookleftarrow',
-  'uparrow','downarrow','updownarrow','Uparrow','Downarrow','Updownarrow',
-  'nearrow','searrow','swarrow','nwarrow',
-  'in','notin','subset','subseteq','supset','supseteq'
-]);
-
-
-function _texTokenize(input){
-  const s = String(input ?? '');
-  const t = [];
-  let i = 0;
-  const push = (type, value)=> t.push({type, value});
-  while (i < s.length){
-    const ch = s[i];
-    if (/\s/.test(ch)){ i++; continue; }
-
-    if (ch === '\\'){
-      const next = s[i+1] || '';
-      if (next === '\\'){ push('cmd', '\\\\'); i += 2; continue; }
-
-      // Non-letter command like \{, \}, \_, \^, \$, \\, \, etc
-      if (!/[A-Za-z]/.test(next)){
-        push('cmd', next); // store the single escaped char, WITHOUT the backslash
-        i += 2;
-        continue;
-      }
-
-      let j = i + 1;
-      while (j < s.length && /[A-Za-z]/.test(s[j])) j++;
-      const name = s.slice(i+1, j); // store WITHOUT the backslash
-      // Be forgiving for common TeX accent shorthand like "\\veca" (missing space/braces).
-      if (name.startsWith('vec') && name.length > 3){
-        push('cmd', 'vec');
-        push('ident', name.slice(3));
-      } else {
-        push('cmd', name);
-      }
-      i = j;
-      continue;
-    }
-
-    if ('{}[]()_^&'.includes(ch)){ push('sym', ch); i++; continue; }
-
-    if (/[0-9]/.test(ch)){
-      let j = i;
-      while (j < s.length && /[0-9.]/.test(s[j])) j++;
-      push('num', s.slice(i, j));
-      i = j;
-      continue;
-    }
-
-    if (/[A-Za-z]/.test(ch)){
-      let j = i;
-      while (j < s.length && /[A-Za-z]/.test(s[j])) j++;
-      push('ident', s.slice(i, j));
-      i = j;
-      continue;
-    }
-
-    // everything else as operator char
-    push('op', ch);
-    i++;
-  }
-  return t;
-}
-
-function _texParser(tokens){
-  let i = 0;
-  const peek = ()=> tokens[i];
-  const next = ()=> tokens[i++];
-  const eof  = ()=> i >= tokens.length;
-
-  const node = (mml, meta={})=> ({ mml, ...meta });
-
-  const row = (nodes)=>{
-    const parts = nodes.filter(n => n && n.mml !== undefined).map(n => n.mml).filter(Boolean);
-    if (!parts.length) return node(_mml('mrow', null, ''));
-    if (parts.length === 1) return node(parts[0], nodes[0] || {});
-    return node(_mml('mrow', null, parts.join('')));
-  };
-
-  const mi = (txt)=> node(_mml('mi', null, _escXml(txt)));
-  const mn = (txt)=> node(_mml('mn', null, _escXml(txt)));
-  const mo = (txt, meta={})=> node(_mml('mo', null, _escXml(txt)), meta);
-
-  const parseExpression = (stopSym=null)=>{
-    const nodes = [];
-    while(!eof()){
-      const tok = peek();
-      if (!tok) break;
-      if (stopSym && tok.type==='sym' && tok.value===stopSym) break;
-      if (tok.type==='sym' && tok.value==='}') break;
-      nodes.push(parsePrimary());
-    }
-    return row(nodes);
-  };
-
-  const parseGroup = ()=>{
-    const tok = peek();
-    if (tok && tok.type==='sym' && tok.value==='{'){
-      next(); // {
-      const expr = parseExpression('}');
-      if (peek() && peek().type==='sym' && peek().value==='}') next();
-      return expr;
-    }
-    // If braces are missing, accept a single atom.
-    return parsePrimary();
-  };
-
-  const parseRawTextGroup = ()=>{
-    // Consume { ... } into a plain string (used for \text{...})
-    let out = '';
-    const tok = peek();
-    if (!(tok && tok.type==='sym' && tok.value==='{')) return out;
-    next(); // {
-    let depth = 1;
-    while(!eof() && depth > 0){
-      const t0 = next();
-      if (t0.type==='sym' && t0.value==='{'){ depth++; out += '{'; continue; }
-      if (t0.type==='sym' && t0.value==='}'){ depth--; if (depth===0) break; out += '}'; continue; }
-      if (t0.type==='cmd'){
-        if (t0.value === '\\\\'){ out += '\n'; continue; }
-        out += (t0.value.length===1 ? t0.value : ('\\' + t0.value));
-        continue;
-      }
-      out += t0.value;
-    }
-    return out;
-  };
-
-  const parseScriptArg = ()=>{
-    const tok = peek();
-    if (!tok) return node(_mml('mrow', null, ''));
-    if (tok.type==='sym' && tok.value==='{') return parseGroup();
-    return parsePrimary();
-  };
-
-  const parseMatrixEnv = (name)=>{
-    const rows = [];
-    let curRow = [];
-    let curCell = [];
-    let depth = 0;
-
-    const flushCell = ()=>{
-      curRow.push(curCell);
-      curCell = [];
-    };
-    const flushRow = ()=>{
-      flushCell();
-      rows.push(curRow);
-      curRow = [];
-    };
-
-    while(!eof()){
-      const tok = peek();
-
-      // End environment? \end{name}
-      if (depth === 0 && tok.type==='cmd' && tok.value==='end'){
-        next(); // end
-        // expect {name}
-        if (peek() && peek().type==='sym' && peek().value==='{'){
-          next();
-          let envName = '';
-          while(!eof()){
-            const tt = next();
-            if (tt.type==='sym' && tt.value==='}') break;
-            envName += tt.value;
-          }
-          if (envName.trim() === name) break;
-        }
-        break;
-      }
-
-      // Track group depth so we don't split inside {...}
-      if (tok.type==='sym' && tok.value==='{') depth++;
-      if (tok.type==='sym' && tok.value==='}') depth = Math.max(0, depth-1);
-
-      // Row separator: \\ at depth 0
-      if (depth === 0 && tok.type==='cmd' && tok.value==='\\\\'){
-        next();
-        flushRow();
-        continue;
-      }
-
-      // Column separator: & at depth 0
-      if (depth === 0 && tok.type==='sym' && tok.value==='&'){
-        next();
-        flushCell();
-        continue;
-      }
-
-      curCell.push(next());
-    }
-
-    if (curCell.length || curRow.length) flushRow();
-
-    const mtrs = rows.map(r=>{
-      const mtds = r.map(cellToks=>{
-        const p2 = _texParser(cellToks);
-        const cellExpr = p2.parseExpression();
-        return _mml('mtd', null, cellExpr.mml);
-      }).join('');
-      return _mml('mtr', null, mtds);
-    }).join('');
-
-    // Spacing: browsers vary a bit in how tightly they pack mtable rows.
-    // Use slightly roomier defaults so vectors/matrices don't look cramped.
-    const table = _mml('mtable', { rowspacing:'0.45em', columnspacing:'0.75em' }, mtrs);
-
-    const fences = {
-      matrix: null,
-      pmatrix: ['(', ')'],
-      bmatrix: ['[', ']'],
-      vmatrix: ['|', '|'],
-      Vmatrix: ['‖', '‖'],
-    };
-    const f = fences[name] || null;
-    if (!f) return node(table);
-    return node(_mml('mrow', null, _mml('mo', null, _escXml(f[0])) + table + _mml('mo', null, _escXml(f[1]))));
-  };
-  const parseCasesEnv = ()=>{
-    // Parses \begin{cases} ... \end{cases}
-    // Split rows on \\ and columns on & at top-level (depth 0)
-    const rows = [];
-    let curRow = [];
-    let curCell = [];
-    let depth = 0;
-
-    const flushCell = ()=>{
-      curRow.push(curCell);
-      curCell = [];
-    };
-    const flushRow = ()=>{
-      flushCell();
-      rows.push(curRow);
-      curRow = [];
-    };
-
-    while(!eof()){
-      const tok = peek();
-
-      // End environment? \end{cases}
-      if (depth === 0 && tok.type==='cmd' && tok.value==='end'){
-        next(); // end
-        if (peek() && peek().type==='sym' && peek().value==='{'){
-          next();
-          let envName = '';
-          while(!eof()){
-            const tt = next();
-            if (tt.type==='sym' && tt.value==='}') break;
-            envName += tt.value;
-          }
-          if (envName.trim() === 'cases') break;
-        }
-        break;
-      }
-
-      // Track group depth so we don't split inside {...}
-      if (tok.type==='sym' && tok.value==='{'){ depth++; curCell.push(next()); continue; }
-      if (tok.type==='sym' && tok.value==='}'){ depth = Math.max(0, depth-1); curCell.push(next()); continue; }
-
-      // Column separator
-      if (depth === 0 && tok.type==='sym' && tok.value==='&'){
-        next();
-        flushCell();
-        continue;
-      }
-
-      // Row separator
-      if (depth === 0 && tok.type==='cmd' && tok.value==='\\\\'){
-        next();
-        flushRow();
-        continue;
-      }
-
-      curCell.push(next());
-    }
-
-    if (curCell.length || curRow.length) flushRow();
-
-    const mtrs = rows.map(r=>{
-      // Ensure 2 columns for cases: expr & condition
-      const r2 = (r.length < 2) ? (r.concat([[]]).slice(0,2)) : r.slice(0,2);
-      const mtds = r2.map(cellToks=>{
-        const p2 = _texParser(cellToks);
-        const cellExpr = p2.parseExpression();
-        return _mml('mtd', null, cellExpr.mml);
-      }).join('');
-      return _mml('mtr', null, mtds);
-    }).join('');
-
-    const table = _mml('mtable', {
-      columnalign: 'left left',
-      rowspacing: '0.35em',
-      columnspacing: '0.9em'
-    }, mtrs);
-
-    // Left curly brace + a little gap before the table
-    const brace = _mml('mo', {fence:'true', stretchy:'true'}, _escXml('{'));
-    const gap = _mml('mspace', {width:'0.25em'}, '');
-    return node(_mml('mrow', null, brace + gap + table));
-  };
-
-
-  const parseAtom = ()=>{
-    const tok = peek();
-    if (!tok) return node(_mml('mrow', null, ''));
-
-    // group
-    if (tok.type==='sym' && tok.value==='{') return parseGroup();
-
-    // numbers / identifiers
-    if (tok.type==='num'){ next(); return mn(tok.value); }
-    if (tok.type==='ident'){ next(); return mi(tok.value); }
-
-    // delimiters
-    if (tok.type==='sym' && '[]()'.includes(tok.value)){ next(); return mo(tok.value); }
-
-    // raw operator char
-    if (tok.type==='op'){ next(); return mo(tok.value); }
-
-    // commands
-    if (tok.type==='cmd'){
-      next();
-
-      // line breaks in non-matrix math: treat as space
-      if (tok.value === '\\\\') return node('');
-
-      // spacing commands (\, \; \! etc) show as nothing
-      if (tok.value === ',' || tok.value === ';' || tok.value === '!' || tok.value === ' ' || tok.value === 'quad' || tok.value === 'qquad'){
-        return node('');
-      }
-
-      // escaped special chars like \{, \}, \_, etc are stored as single-char cmd
-      if (tok.value.length === 1 && '{}_^%$#&'.includes(tok.value)){
-        return mo(tok.value);
-      }
-
-      // \left / \right: ignore (next token will be the delimiter)
-      if (tok.value === 'left' || tok.value === 'right'){
-        return node('');
-      }
-
-      if (tok.value === 'frac'){
-        const num = parseGroup();
-        const den = parseGroup();
-        return node(_mml('mfrac', null, num.mml + den.mml));
-      }
-
-      if (tok.value === 'sqrt'){
-        // optional root index: \sqrt[n]{x}
-        if (peek() && peek().type==='sym' && peek().value==='['){
-          next(); // [
-          const idxExpr = parseExpression(']');
-          if (peek() && peek().type==='sym' && peek().value===']') next();
-          const rad = parseGroup();
-          return node(_mml('mroot', null, rad.mml + idxExpr.mml));
-        }
-        const rad = parseGroup();
-        return node(_mml('msqrt', null, rad.mml));
-      }
-
-      if (tok.value === 'text'){
-        const txt = parseRawTextGroup();
-        // Tokenizer strips whitespace, so add a small inter-word space after text blocks
-        // (works well for typical cases like \text{wenn } x \ge 0).
-        const t = _mml('mtext', null, _escXml(txt));
-        const sp = _mml('mspace', {width:'0.2em'}, '');
-        return node(_mml('mrow', null, t + sp));
-      }
-
-      // \boxed{...}
-      // We intentionally *do not* rely on MathML <menclose> here because support is spotty
-      // (and CSS borders on MathML nodes can clip badly). Boxing is handled at the
-      // HTML wrapper level in the markdown renderer.
-      if (tok.value === 'boxed'){
-        const arg = (peek() && peek().type==='sym' && peek().value==='{') ? parseGroup() : parseAtom();
-        return arg;
-      }
-
-      // Blackboard bold:
-
-      // Blackboard bold: \mathbb{R}, \mathbb{D}_f, etc.
-      // Render via MathML mathvariant="double-struck" (no external libs).
-      if (tok.value === 'mathbb'){
-        const arg = (peek() && peek().type==='sym' && peek().value==='{') ? parseGroup() : parseAtom();
-        return node(_mml('mstyle', {mathvariant:'double-struck'}, arg.mml));
-      }
-
-      if (tok.value === 'begin'){
-        // expect {envName}
-        let envName = '';
-        if (peek() && peek().type==='sym' && peek().value==='{'){
-          next();
-          while(!eof()){
-            const tt = next();
-            if (tt.type==='sym' && tt.value==='}') break;
-            envName += tt.value;
-          }
-        }
-        envName = envName.trim();
-        if (['matrix','pmatrix','bmatrix','vmatrix','Vmatrix'].includes(envName)){
-          return parseMatrixEnv(envName);
-        }
-        if (envName === 'cases'){
-          return parseCasesEnv();
-        }
-        return mi(envName || '');
-      }
-
-      // big operators
-      if (tok.value === 'sum')  return mo('∑', { bigop:'sum' });
-      if (tok.value === 'prod') return mo('∏', { bigop:'prod' });
-      if (tok.value === 'int')  return mo('∫', { bigop:'int' });
-
-      // accents
-      if (tok.value === 'vec'){
-        const arg = (peek() && peek().type==='sym' && peek().value==='{') ? parseGroup() : parseAtom();
-        const accent = _mml('mo', {accent:'true'}, _escXml('⃗'));
-        return node(_mml('mover', {accent:'true'}, arg.mml + accent));
-      }
-
-      // mapped symbols
-      if (_TEX_SYMBOLS[tok.value]){
-        const ch = _TEX_SYMBOLS[tok.value];
-        return _TEX_OPS.has(tok.value) ? mo(ch) : mi(ch);
-      }
-
-      // default: treat unknown command as identifier (best effort)
-      return mi(tok.value);
-    }
-
-    next();
-    return mi(tok.value || '');
-  };
-
-  const applyScripts = (base)=>{
-    let sub = null, sup = null;
-
-    while(!eof()){
-      const tok = peek();
-      if (!tok || tok.type!=='sym' || (tok.value!=='_' && tok.value!=='^')) break;
-      next(); // _ or ^
-      const arg = parseScriptArg();
-      if (tok.value === '_') sub = arg;
-      else sup = arg;
-    }
-
-    if (!sub && !sup) return base;
-
-    if (sub && sup){
-      if (base.bigop === 'sum' || base.bigop === 'prod') return node(_mml('munderover', null, base.mml + sub.mml + sup.mml));
-      return node(_mml('msubsup', null, base.mml + sub.mml + sup.mml));
-    }
-    if (sub){
-      if (base.bigop === 'sum' || base.bigop === 'prod') return node(_mml('munder', null, base.mml + sub.mml));
-      return node(_mml('msub', null, base.mml + sub.mml));
-    }
-    if (sup){
-      if (base.bigop === 'sum' || base.bigop === 'prod') return node(_mml('mover', null, base.mml + sup.mml));
-      return node(_mml('msup', null, base.mml + sup.mml));
-    }
-    return base;
-  };
-
-  const parsePrimary = ()=> applyScripts(parseAtom());
-
-  return { parseExpression };
-}
-
-const texToMathML = (tex, display=false)=>{
-  const raw = String(tex ?? '');
-  const key = (display ? 'B|' : 'I|') + raw;
-  if (_mathmlCache.has(key)) return _mathmlCache.get(key);
-
-  let out = '';
-  try{
-    const tokens = _texTokenize(raw);
-    const p = _texParser(tokens);
-    const expr = p.parseExpression();
-    const body = _mml('mstyle', {displaystyle: display ? 'true' : 'false'}, expr.mml);
-    out = display ? _mml('math', {display:'block'}, body) : _mml('math', null, body);
-  }catch(_e){
-    out = `<code>${esc(raw)}</code>`;
-  }
-
-  _mathmlCache.set(key, out);
-  return out;
-};
+  const { texToMathML } = initMathML(esc);
+  const { md } = initMarkdown({
+    esc, texToMathML, iconSvg, languageInfo, highlightCode,
+    // Resolve Mermaid lazily; its initialization stays at the original location.
+    mermaidToSvg: (...args) => mermaidToSvg(...args)
+  });
 
   const now = () => Date.now();
   const fmt = (ts) => new Date(ts||Date.now()).toLocaleString(undefined,{weekday:'short',hour:'2-digit',minute:'2-digit'});
@@ -687,6 +106,26 @@ const texToMathML = (tex, display=false)=>{
       throw err;
     }
     return ct.includes('application/json') ? res.json() : res.text();
+  }
+
+  // Catalog-only transport: bypass browser/proxy caches and validate the actual API envelope.
+  async function fetchORCatalog(action, data={}) {
+    const url = `api.php?action=${encodeURIComponent(action)}&_catalog=119-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const res = await fetch(url, {method:'POST', cache:'no-store', credentials:'same-origin', headers:{'Accept':'application/json','Content-Type':'application/json'}, body:JSON.stringify(data)});
+    const raw = await res.text();
+    const ct = res.headers.get('content-type') || 'no Content-Type';
+    const details = `Local API ${action}: HTTP ${res.status}, ${ct}, ${raw.length} chars, backend ${res.headers.get('X-PWC-Catalog-Version') || 'unknown'}`;
+    let r;
+    try { r = JSON.parse(raw.replace(/^\uFEFF/,'')); } catch (_) {
+      if (res.status===401 && typeof window.llcShowLogin==='function') window.llcShowLogin('Unauthorized');
+      throw new Error(details + ': response is not JSON' + (/^\s*</.test(raw) ? ' (HTML/XML)' : '') + '.');
+    }
+    if (res.status===401 && typeof window.llcShowLogin==='function') window.llcShowLogin('Unauthorized');
+    if (!res.ok || r?.error) throw new Error(String(r?.error || details) + (r?.catalog_version===119 ? ' [backend 119]' : ' ['+details+']'));
+    if (!Array.isArray(r?.models)) throw new Error(details + ': missing models array.');
+    if (!r.models.length) throw new Error(details + ': empty models array (upstream '+(r.upstream_count ?? 'unknown')+').');
+    if (r.catalog_version!==119) throw new Error(details + ': outdated PHP backend; deploy the complete update and reload PHP OPcache.');
+    return r;
   }
 
   let localLightAIInitPromise = null;
@@ -801,11 +240,11 @@ Delete the local file anyway? A stale index may remain in ragd.`);
     users: [],
     user: null,
     models: [],
-    ui: { autoScroll:true, syntaxHighlighting:true, highlightUserMessages:false, model:'', connectionId:'', systemPrompt:'', ragAvailable:false, ragAutoEnable:false, ragUrl:'', ragTopK:8, ragTimeoutSec:180, ragDefaultMode:'hybrid', webPreferAttachments:false, mediaImageInline:true, mediaAudioInline:false, uploadHardLimitMb:50, mediaImageInlineLimitMb:8, mediaAudioInlineLimitMb:15, pdfMemorySaving:false, agentActivityMode:'tail', agentActivityMaxTokens:1000, agentCompactAboveTokens:100000, agentCompactKeepToolRounds:6, agentCompactEmergencyEnabled:false, agentCompactModelKey:'__current__', agentCompactReasoningNone:true, webAutoEnable:false, webSearchAutoEnable:false, webAllowPrivate:false, webFetchMaxChars:50000, webToolMaxChars:60000, searchProvider:'serper', serperApiKey:'', braveApiKey:'', exaApiKey:'', searchCustomUrl:'', searchCustomNewsUrl:'', searchCustomAllowPrivate:false, searchCustomApiKey:'', searchNgxUrl:'', searchNgxAllowPrivate:false, searchNgxApiKey:'', searchGl:'us', searchHl:'en', searchNum:10, imageProvider:'openai', imageBaseUrl:'https://api.openai.com/v1', imageApiKey:'', imageModel:'gpt-image-2', imageOpenaiModels:[], imageOpenaiModelsBusy:false, imageOpenaiModelsError:'', imageOpenrouterBaseUrl:'https://openrouter.ai/api/v1', imageOpenrouterApiKey:'', imageOpenrouterModel:'google/gemini-3-pro-image-preview', imageOpenrouterModels:[], imageOpenrouterModelsBusy:false, imageComfyProfiles:[], imageComfyProfileId:'', imageSettingsMode:'generation', imageEditComfyProfiles:[], imageEditComfyProfileId:'', imageEditComfyUrl:'', imageEditComfyWorkflow:'', imageEditComfyBindings:'', imageEditComfySeed:-1, imageEditComfySteps:20, imageEditComfyGuidance:3.5, imageEditComfyWidth:1024, imageEditComfyHeight:1024, imageEditComfyBatch:1, imageEditComfyMegapixels:1, imageEditComfyTimeout:900, imageEditComfyApplyDefaults:false, imageAutoEnable:false, imageSize:'auto', imageQuality:'auto', imageBackground:'auto', imageOutputFormat:'png', visionAutoAttachLastImage:true, voiceApiKey:'', voiceAutoEnable:false, voiceAutoSend:true, voiceTtsProvider:'browser', voiceTtsModel:'gpt-4o-mini-tts', voiceTtsVoice:'marin', usersShowAll:false, pricing: [], customTools: [], customToolsJson: '[]', customToolsAutoEnable:false, mcpServers: [], mcpServersJson: '[]', mcpServersAutoEnable:false, mcpContextMode:'externalize', mcpExternalizeAboveTokens:6000, mcpPreviewMaxTokens:2500, mcpFullFirstPassMaxTokens:32000, modelCapabilityOverrides:{} },
+    ui: { autoScroll:true, syntaxHighlighting:true, highlightUserMessages:false, model:'', connectionId:'', systemPrompt:'', ragAvailable:false, ragAutoEnable:false, ragUrl:'', ragTopK:8, ragTimeoutSec:180, ragDefaultMode:'hybrid', webPreferAttachments:false, mediaImageInline:true, mediaAudioInline:false, uploadHardLimitMb:50, mediaImageInlineLimitMb:8, mediaAudioInlineLimitMb:15, pdfMemorySaving:false, agentActivityMode:'tail', agentActivityMaxTokens:1000, agentCompactAboveTokens:100000, agentCompactKeepToolRounds:6, agentCompactEmergencyEnabled:false, agentCompactModelKey:'__current__', agentCompactReasoningNone:true, webAutoEnable:false, webSearchAutoEnable:false, webAllowPrivate:false, webFetchMaxChars:50000, webToolMaxChars:60000, searchProvider:'freeserp', firecrawlApiKey:'', serperApiKey:'', braveApiKey:'', exaApiKey:'', searchCustomUrl:'', searchCustomNewsUrl:'', searchCustomAllowPrivate:false, searchCustomApiKey:'', searchNgxUrl:'', searchNgxAllowPrivate:false, searchNgxApiKey:'', searchGl:'us', searchHl:'en', searchNum:10, imageProvider:'openai', imageBaseUrl:'https://api.openai.com/v1', imageApiKey:'', imageModel:'gpt-image-2.6-sunburst', imageOpenaiModels:[], imageOpenaiModelsBusy:false, imageOpenaiModelsError:'', imageOpenrouterBaseUrl:'https://openrouter.ai/api/v1', imageOpenrouterApiKey:'', imageOpenrouterModel:'google/gemini-3-pro-image-preview', imageOpenrouterModels:[], imageOpenrouterModelsBusy:false, imageOpenrouterModelsLoaded:false, imageComfyProfiles:[], imageComfyProfileId:'', imageSettingsMode:'generation', imageEditProvider:'comfyui', imageEditOpenaiModel:'gpt-image-2.6-sunburst', imageEditOpenrouterModel:'google/gemini-3-pro-image-preview', imageOpenrouterModelsError:'', imageEditComfyProfiles:[], imageEditComfyProfileId:'', imageEditComfyUrl:'', imageEditComfyWorkflow:'', imageEditComfyBindings:'', imageEditComfySeed:-1, imageEditComfySteps:20, imageEditComfyGuidance:3.5, imageEditComfyWidth:1024, imageEditComfyHeight:1024, imageEditComfyBatch:1, imageEditComfyMegapixels:1, imageEditComfyTimeout:900, imageEditComfyApplyDefaults:false, imageAutoEnable:false, videoAutoEnable:false, imageSize:'auto', imageQuality:'auto', imageBackground:'auto', imageOutputFormat:'png', visionAutoAttachLastImage:true, voiceApiKey:'', voiceAutoEnable:false, voiceAutoSend:true, voiceTtsProvider:'browser', voiceTtsModel:'gpt-4o-mini-tts', voiceTtsVoice:'marin', usersShowAll:false, pricing: [], customTools: [], customToolsJson: '[]', customToolsAutoEnable:false, mcpServers: [], mcpServersJson: '[]', mcpServersAutoEnable:false, mcpContextMode:'externalize', mcpExternalizeAboveTokens:6000, mcpPreviewMaxTokens:2500, mcpFullFirstPassMaxTokens:32000, modelCapabilityOverrides:{} },
     defaults: { systemPrompt:'' },
     loadingChat: false,
     attachments: [],
-    webtools: { web: false, search: false, rag: false, rag_mode: 'default', image: false, document: false, code_workspace: false, workspace_id: '', workspace_name: '', workspace_access: 'write', workspace_strategy: 'efficient', workspace_offer_download: true, custom_tools: [], mcp_servers: [] },
+    webtools: { web: false, search: false, rag: false, rag_mode: 'default', image: false, video: false, document: false, code_workspace: false, workspace_id: '', workspace_name: '', workspace_access: 'write', workspace_strategy: 'efficient', workspace_offer_download: true, custom_tools: [], mcp_servers: [] },
     ragActivity: null,
     ragCapabilities: new Map(), // chat_id -> lazy /v1/status capability snapshot; no polling
     ragCapabilityPending: new Map(),
@@ -1053,6 +492,7 @@ const searchInheritNote = $('#search-inherit-note');
 const settingSerperKey = $('#setting-serper-api-key');
 const settingBraveKey = $('#setting-brave-api-key');
 const settingExaKey = $('#setting-exa-api-key');
+const settingFirecrawlKey = $('#setting-firecrawl-api-key');
 const settingSearchCustomUrl = $('#setting-search-custom-url');
 const settingSearchCustomNewsUrl = $('#setting-search-custom-news-url');
 const searchCustomNewsWrap = $('#search-custom-news-wrap');
@@ -1068,6 +508,9 @@ const searchCustomHint = $('#search-custom-hint');
 const searchSerperFields = $('#search-serper-fields');
 const searchBraveFields = $('#search-brave-fields');
 const searchExaFields = $('#search-exa-fields');
+const searchFirecrawlFields = $('#search-firecrawl-fields');
+const searchFreeSerpFields = $('#search-freeserp-fields');
+const searchPuriliFields = $('#search-purili-fields');
 const searchCustomFields = $('#search-custom-fields');
 const searchNgxFields = $('#search-searchngx-fields');
 
@@ -1155,6 +598,38 @@ const settingImageComfyTimeout = $('#setting-image-comfyui-timeout');
 const settingImageComfyApplyDefaults = $('#setting-image-comfyui-apply-defaults');
 const imageGenerationSettings = $('#image-generation-settings');
 const imageEditingSettings = $('#image-editing-settings');
+const settingImageEditProvider = $('#setting-image-edit-provider');
+const imageEditSdCppFields = $('#image-edit-sdcpp-fields');
+const settingImageEditSdCppBaseUrl = $('#setting-image-edit-sdcpp-base-url');
+const settingImageEditSdCppApiKey = $('#setting-image-edit-sdcpp-api-key');
+const settingImageEditSdCppModel = $('#setting-image-edit-sdcpp-model');
+const settingImageEditSdCppNegativePrompt = $('#setting-image-edit-sdcpp-negative-prompt');
+const settingImageEditSdCppWidth = $('#setting-image-edit-sdcpp-width');
+const settingImageEditSdCppHeight = $('#setting-image-edit-sdcpp-height');
+const settingImageEditSdCppBatch = $('#setting-image-edit-sdcpp-batch');
+const settingImageEditSdCppSeed = $('#setting-image-edit-sdcpp-seed');
+const settingImageEditSdCppSteps = $('#setting-image-edit-sdcpp-steps');
+const settingImageEditSdCppCfgScale = $('#setting-image-edit-sdcpp-cfg-scale');
+const settingImageEditSdCppGuidance = $('#setting-image-edit-sdcpp-guidance');
+const settingImageEditSdCppSamplingMethod = $('#setting-image-edit-sdcpp-sampling-method');
+const settingImageEditSdCppScheduler = $('#setting-image-edit-sdcpp-scheduler');
+const settingImageEditSdCppFlowShift = $('#setting-image-edit-sdcpp-flow-shift');
+const settingImageEditSdCppExtraArgs = $('#setting-image-edit-sdcpp-extra-args');
+const settingImageEditSdCppTimeout = $('#setting-image-edit-sdcpp-timeout');
+const settingImageEditSdCppAutoVaeTiling768 = $('#setting-image-edit-sdcpp-auto-vae-tiling-768');
+const imageEditOpenaiFields = $('#image-edit-openai-fields');
+const settingImageEditOpenaiBaseUrl = $('#setting-image-edit-openai-base-url');
+const settingImageEditOpenaiApiKey = $('#setting-image-edit-openai-api-key');
+const settingImageEditOpenaiModel = $('#setting-image-edit-openai-model');
+const settingImageEditOpenaiModelsRefresh = $('#setting-image-edit-openai-models-refresh');
+const settingImageEditOpenaiModelsStatus = $('#setting-image-edit-openai-models-status');
+const imageEditOpenrouterFields = $('#image-edit-openrouter-fields');
+const imageEditComfyFields = $('#image-edit-comfyui-fields');
+const settingImageEditOpenrouterBaseUrl = $('#setting-image-edit-openrouter-base-url');
+const settingImageEditOpenrouterApiKey = $('#setting-image-edit-openrouter-api-key');
+const settingImageEditOpenrouterModel = $('#setting-image-edit-openrouter-model');
+const settingImageEditOpenrouterModelsRefresh = $('#setting-image-edit-openrouter-models-refresh');
+const settingImageEditOpenrouterModelsStatus = $('#setting-image-edit-openrouter-models-status');
 const settingImageModeGeneration = $('#setting-image-mode-generation');
 const settingImageModeEditing = $('#setting-image-mode-editing');
 const settingImageEditComfyProfile = $('#setting-image-edit-comfyui-profile');
@@ -2912,9 +2387,21 @@ ${h}
     modelImageCapabilityDetected.textContent = key ? `Detected: ${detected}${source && source!=='unknown' ? ` (${source})` : ''}` : '';
   }
 
+  function chatgptConnectionStatus(it){
+    if (Number(it.enabled??1)!==1) return '';
+    if (Number(it.reconnect_required??0)===1) return 'reconnect_required';
+    return state.chatgptStatus?.[it.id] || '';
+  }
+  function chatgptStatusText(status){
+    return ({reconnect_required:'Sign-in required – reconnect in Settings → Connections.', unavailable:'Model refresh failed – last known models may be shown.', no_models:'No models returned by ChatGPT.'})[status] || '';
+  }
   function renderModels(){
     modelList.innerHTML = '';
-    let models = state.models || [];
+    let models = (state.models || []).filter(m=>{
+      if (!String(m.connection_id||'').startsWith('chatgpt_')) return true;
+      const c=state.connections.find(x=>x.id===m.connection_id);
+      return c && Number(c.enabled??1)===1 && chatgptConnectionStatus(c)!=='reconnect_required';
+    });
 
     // Filter
     const q = String(state.modelFilter || '').trim().toLowerCase();
@@ -2937,6 +2424,7 @@ ${h}
             <span style="display:flex;gap:6px;align-items:center;">
               <span class="model-badge">${esc(m.connection_label||'')}</span>
               ${active?'<span class="model-badge">active</span>':''}
+              ${m.chatgpt_stale?'<span class="model-badge">cached</span>':''}
             </span>
           </button>
           ${canEject ? `<button class="model-eject-btn" type="button" data-key="${esc(m.key)}" title="Unload model from VRAM" aria-label="Unload ${esc(m.label||m.id)} from VRAM">
@@ -2980,6 +2468,16 @@ ${h}
       }
     }
 
+    // A provider with no selectable model must still be visible as a connection.
+    for (const c of state.connections.filter(x=>x.connection_type==='chatgpt' && Number(x.enabled??1)===1)) {
+      const status=chatgptConnectionStatus(c);
+      if (!chatgptStatusText(status)) continue;
+      if (q && !`${c.label||''} ${c.id} ${chatgptStatusText(status)}`.toLowerCase().includes(q)) continue;
+      const warning=document.createElement('li');
+      warning.className='model-group';
+      warning.innerHTML=`<div class="model-group-title">${esc(c.label||'ChatGPT')}</div><div class="muted" style="padding:8px 12px">${esc(chatgptStatusText(status))}</div>`;
+      modelList.appendChild(warning);
+    }
     const li = document.createElement('li');
     li.innerHTML = `<button class="model-item-btn" data-key="__custom__">Custom…</button>`;
     modelList.appendChild(li);
@@ -3031,6 +2529,7 @@ ${h}
     if (name === 'pricing') {
       renderPricingSettingsUI();
     }
+    if (name === 'video') renderVideoSettingsUI();
     if (name === 'custom-tools') {
       renderCustomToolsSettingsUI();
     }
@@ -3881,7 +3380,8 @@ settingWebToolMaxChars?.addEventListener('change', async ()=>{
 
 // Search settings
 const isSearchConfigured = ()=>{
-  const prov = String(state.ui.searchProvider || 'serper');
+  const prov = String(state.ui.searchProvider || 'freeserp');
+  if (['freeserp', 'purili', 'firecrawl'].includes(prov)) return true;
   if (prov === 'serper') return !!String(state.ui.serperApiKey || '').trim();
   if (prov === 'brave') return !!String(state.ui.braveApiKey || '').trim();
   if (prov === 'exa') return !!String(state.ui.exaApiKey || '').trim();
@@ -3892,14 +3392,14 @@ const isSearchConfigured = ()=>{
 
 const renderSearchSettingsUI = ()=>{
   const locked = !!(state.perms.inheritGlobalSearch && state.user && String(state.user.role||'user')==='user');
-  const prov = String(state.ui.searchProvider || 'serper');
+  const prov = String(state.ui.searchProvider || 'freeserp');
   if (settingSearchProvider) settingSearchProvider.value = prov;
   if (searchInheritNote) searchInheritNote.classList.toggle('hidden', !locked);
 
   // Lock down search configuration fields when inherited globally.
   const setDis = (el, dis)=>{ try{ if(el) el.disabled = !!dis; }catch(_){ } };
   [
-    settingSearchProvider, settingSerperKey, settingBraveKey, settingExaKey, settingSearchCustomUrl, settingSearchCustomNewsUrl,
+    settingSearchProvider, settingSerperKey, settingBraveKey, settingExaKey, settingFirecrawlKey, settingSearchCustomUrl, settingSearchCustomNewsUrl,
     settingSearchCustomAllowPrivate, settingSearchCustomKey, settingSearchNgxUrl, settingSearchNgxAllowPrivate,
     settingSearchNgxKey, settingSearchGl, settingSearchHl, settingSearchNum
   ].forEach(el=> setDis(el, locked));
@@ -3907,6 +3407,9 @@ const renderSearchSettingsUI = ()=>{
   if (searchSerperFields) searchSerperFields.classList.toggle('hidden', prov !== 'serper');
   if (searchBraveFields) searchBraveFields.classList.toggle('hidden', prov !== 'brave');
   if (searchExaFields) searchExaFields.classList.toggle('hidden', prov !== 'exa');
+  if (searchFirecrawlFields) searchFirecrawlFields.classList.toggle('hidden', prov !== 'firecrawl');
+  if (searchFreeSerpFields) searchFreeSerpFields.classList.toggle('hidden', prov !== 'freeserp');
+  if (searchPuriliFields) searchPuriliFields.classList.toggle('hidden', prov !== 'purili');
   if (searchCustomFields) searchCustomFields.classList.toggle('hidden', prov !== 'custom');
   if (searchNgxFields) searchNgxFields.classList.toggle('hidden', prov !== 'searchngx');
 
@@ -3921,8 +3424,23 @@ const saveSearchSettings = async (patch)=>{
 };
 
 settingSearchProvider?.addEventListener('change', async ()=>{
-  state.ui.searchProvider = String(settingSearchProvider.value || 'serper');
-  await saveSearchSettings({ search_provider: state.ui.searchProvider });
+  const previous = state.ui.searchProvider;
+  const next = String(settingSearchProvider.value || 'freeserp');
+  settingSearchProvider.disabled = true;
+  try {
+    await api('settings_save', { search_provider: next });
+    state.ui.searchProvider = next;
+  } catch (err) {
+    state.ui.searchProvider = previous;
+    window.alert('Could not save search provider: ' + (err?.message || 'Unknown error'));
+  } finally {
+    renderSearchSettingsUI();
+  }
+});
+
+settingFirecrawlKey?.addEventListener('change', async ()=>{
+  state.ui.firecrawlApiKey = String(settingFirecrawlKey.value || '').trim();
+  await saveSearchSettings({ firecrawl_api_key: state.ui.firecrawlApiKey });
   renderSearchSettingsUI();
 });
 
@@ -4452,6 +3970,13 @@ const renderComfyProfileOptions = ()=>{
   settingImageComfyProfile.value = selected;
 };
 
+const isImageEditConfigured = ()=>{
+  if (state.ui.imageEditProvider === 'sdcpp') return !!String(state.ui.imageEditSdCppBaseUrl || state.ui.imageSdCppBaseUrl || 'http://127.0.0.1:1234/v1').trim();
+  if (state.ui.imageEditProvider === 'openai') return !!String(state.ui.imageApiKey || '').trim() && !!String(state.ui.imageEditOpenaiModel || '').trim();
+  if (state.ui.imageEditProvider === 'openrouter') return !!String(state.ui.imageOpenrouterApiKey || '').trim() && !!String(state.ui.imageEditOpenrouterModel || '').trim();
+  return !!String(state.ui.imageEditComfyUrl || '').trim() && !!String(state.ui.imageEditComfyWorkflow || '').trim();
+};
+
 const isImageConfigured = ()=>{
   const prov = String(state.ui.imageProvider || 'openai');
   if (prov === 'openai') return !!String(state.ui.imageApiKey || '').trim();
@@ -4467,33 +3992,40 @@ const isImageConfigured = ()=>{
 
 
 const renderOpenaiImageModelOptions = ()=>{
-  if (!settingImageModel) return;
-  const cur = String(state.ui.imageModel || 'gpt-image-2');
   const models = Array.isArray(state.ui.imageOpenaiModels) ? state.ui.imageOpenaiModels : [];
-  const items = models.length ? models : [{ id: cur }];
-  const seen = new Set();
-  let html = '';
-  for (const m of items){
-    const id = String(m?.id || '').trim();
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    html += `<option value="${esc(id)}">${esc(id)}</option>`;
-  }
-  // Preserve a previously configured/custom model even if /models does not return it
-  // for the current key/project, or if OpenAI changes its image-model naming scheme.
-  if (cur && !seen.has(cur)) html = `<option value="${esc(cur)}">${esc(cur)}</option>` + html;
-  settingImageModel.innerHTML = html;
-  settingImageModel.value = cur;
-  if (settingImageModelsStatus) {
-    if (state.ui.imageOpenaiModelsBusy) settingImageModelsStatus.textContent = 'Loading OpenAI image models…';
-    else if (state.ui.imageOpenaiModelsError) settingImageModelsStatus.textContent = state.ui.imageOpenaiModelsError;
-    else if (models.length) settingImageModelsStatus.textContent = `${models.length} image model${models.length === 1 ? '' : 's'} loaded from /models.`;
-    else settingImageModelsStatus.textContent = 'OpenAI image models will be loaded from /models. The API exposes basic model metadata only, so image model IDs are filtered by naming pattern.';
+  let official = false;
+  try { official = new URL(state.ui.imageBaseUrl || 'https://api.openai.com/v1').hostname === 'api.openai.com'; } catch(_){}
+  const retired = id=>official && /^(?:dall-e-(?:2|3)|gpt-image-1(?:\.5|-mini)?|chatgpt-image-latest)(?:$|-)/i.test(id);
+  for (const [select, status, configured] of [
+    [settingImageModel, settingImageModelsStatus, state.ui.imageModel],
+    [settingImageEditOpenaiModel, settingImageEditOpenaiModelsStatus, state.ui.imageEditOpenaiModel],
+  ]) {
+    if (!select) continue;
+    const cur = String(configured || 'gpt-image-2.6-sunburst');
+    const items = models.length ? models : [{id:cur}];
+    const seen = new Set();
+    let html = '';
+    for (const m of items) {
+      const id = String(m?.id || '').trim();
+      if (!id || seen.has(id) || retired(id)) continue;
+      seen.add(id);
+      html += `<option value="${esc(id)}">${esc(id)}</option>`;
+    }
+    if (cur && !seen.has(cur)) html = `<option value="${esc(cur)}">${esc(cur)}${retired(cur) ? ' (retired — select another model)' : ''}</option>` + html;
+    select.innerHTML = html;
+    select.value = cur;
+    if (status) {
+      if (state.ui.imageOpenaiModelsBusy) status.textContent = 'Loading OpenAI image models…';
+      else if (state.ui.imageOpenaiModelsError) status.textContent = state.ui.imageOpenaiModelsError;
+      else if (retired(cur)) status.textContent = 'This model has been retired by OpenAI. Refresh and select a current model.';
+      else if (models.length) status.textContent = `${models.length} image model${models.length === 1 ? '' : 's'} loaded from /models.`;
+      else status.textContent = 'OpenAI image models will be loaded from /models. IDs are filtered by naming pattern.';
+    }
   }
 };
 
 const maybeFetchOpenaiImageModels = async (force=false)=>{
-  if (String(state.ui.imageProvider || 'openai') !== 'openai') return;
+  if (String(state.ui.imageProvider || 'openai') !== 'openai' && state.ui.imageEditProvider !== 'openai') return;
   if (state.ui.imageOpenaiModelsBusy) return;
   if (!force && Array.isArray(state.ui.imageOpenaiModels) && state.ui.imageOpenaiModels.length) return;
   if (!force && String(state.ui.imageOpenaiModelsError || '').trim()) return;
@@ -4522,7 +4054,7 @@ const renderOpenrouterImageModelOptions = ()=>{
   if (!settingImageOpenrouterModel) return;
   const cur = String(state.ui.imageOpenrouterModel || 'google/gemini-3-pro-image-preview');
   const models = Array.isArray(state.ui.imageOpenrouterModels) ? state.ui.imageOpenrouterModels : [];
-  const items = models.length ? models : [{ id: cur, name: cur }];
+  const items = models.filter(m=>m?.supports_generation === true);
   const seen = new Set();
   let html = '';
   for (const m of items){
@@ -4533,30 +4065,60 @@ const renderOpenrouterImageModelOptions = ()=>{
     const label = name === id ? id : `${name} — ${id}`;
     html += `<option value="${esc(id)}">${esc(label)}</option>`;
   }
-  if (cur && !seen.has(cur)) html = `<option value="${esc(cur)}">${esc(cur)}</option>` + html;
+  if (cur && !seen.has(cur)) html = `<option value="${esc(cur)}">${esc(cur)}${models.length ? ' (not listed for generation)' : ''}</option>` + html;
   settingImageOpenrouterModel.innerHTML = html;
   settingImageOpenrouterModel.value = cur;
   if (settingImageOpenrouterModelsStatus) {
     if (state.ui.imageOpenrouterModelsBusy) settingImageOpenrouterModelsStatus.textContent = 'Loading OpenRouter image models…';
-    else if (models.length) settingImageOpenrouterModelsStatus.textContent = `${models.length} OpenRouter image models loaded from /models.`;
-    else settingImageOpenrouterModelsStatus.textContent = 'OpenRouter image models will be loaded from /models?output_modalities=image.';
+    else if (state.ui.imageOpenrouterModelsError) settingImageOpenrouterModelsStatus.textContent = state.ui.imageOpenrouterModelsError;
+    else if (state.ui.imageOpenrouterModelsLoaded) settingImageOpenrouterModelsStatus.textContent = items.length ? `${items.length} generation models loaded from /images/models.${seen.has(cur) ? '' : ' Select a listed model to use the Image API.'}` : 'OpenRouter returned no compatible image generation models. Refresh to retry.';
+    else settingImageOpenrouterModelsStatus.textContent = 'OpenRouter image models will be loaded from /images/models.';
+  }
+};
+
+const renderOpenrouterEditModelOptions = ()=>{
+  if (!settingImageEditOpenrouterModel) return;
+  const cur = String(state.ui.imageEditOpenrouterModel || 'google/gemini-3-pro-image-preview');
+  const models = Array.isArray(state.ui.imageOpenrouterModels) ? state.ui.imageOpenrouterModels : [];
+  const compatible = models.filter(m=>m?.supports_editing === true);
+  const seen = new Set();
+  let html = '';
+  for (const m of compatible) {
+    const id = String(m.id || '').trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = String(m.name || id);
+    html += `<option value="${esc(id)}">${esc(name === id ? id : `${name} — ${id}`)}</option>`;
+  }
+  if (!seen.has(cur)) html = `<option value="${esc(cur)}">${esc(cur)}${models.length ? ' (not verified for editing)' : ''}</option>` + html;
+  settingImageEditOpenrouterModel.innerHTML = html;
+  settingImageEditOpenrouterModel.value = cur;
+  if (settingImageEditOpenrouterModelsStatus) {
+    settingImageEditOpenrouterModelsStatus.textContent = state.ui.imageOpenrouterModelsBusy ? 'Loading OpenRouter image models…'
+      : state.ui.imageOpenrouterModelsError || (state.ui.imageOpenrouterModelsLoaded ? (compatible.length ? `${compatible.length} Image API models support reference images. ${seen.has(cur) ? '' : 'Select a listed model to use editing. '}` : 'OpenRouter returned no compatible image editing models. Refresh to retry. ') : 'Refresh to load compatible models. ')
+      + 'Selected source images are sent to OpenRouter.';
   }
 };
 
 const maybeFetchOpenrouterImageModels = async (force=false)=>{
-  if (String(state.ui.imageProvider || 'openai') !== 'openrouter') return;
+  if (String(state.ui.imageProvider || 'openai') !== 'openrouter' && state.ui.imageEditProvider !== 'openrouter') return;
   if (state.ui.imageOpenrouterModelsBusy) return;
   if (!force && Array.isArray(state.ui.imageOpenrouterModels) && state.ui.imageOpenrouterModels.length) return;
   state.ui.imageOpenrouterModelsBusy = true;
+  state.ui.imageOpenrouterModelsLoaded = false;
+  state.ui.imageOpenrouterModelsError = '';
   renderOpenrouterImageModelOptions();
+  renderOpenrouterEditModelOptions();
   try{
-    const r = await api('image_openrouter_models');
-    state.ui.imageOpenrouterModels = Array.isArray(r?.models) ? r.models : [];
+    const r = await fetchORCatalog('image_openrouter_models');
+    state.ui.imageOpenrouterModels = r.models;
+    state.ui.imageOpenrouterModelsLoaded = true;
   }catch(ex){
-    if (settingImageOpenrouterModelsStatus) settingImageOpenrouterModelsStatus.textContent = ex?.message || 'Could not load OpenRouter image models.';
+    state.ui.imageOpenrouterModelsError = ex?.message || 'Could not load OpenRouter image models.';
   }finally{
     state.ui.imageOpenrouterModelsBusy = false;
     renderOpenrouterImageModelOptions();
+    renderOpenrouterEditModelOptions();
   }
 };
 
@@ -4586,7 +4148,8 @@ const renderImageSettingsUI = ()=>{
     settingImageComfyUrl, settingImageComfyWorkflow, settingImageComfyBindings, settingImageComfyAutodetect,
     settingImageComfySeed, settingImageComfySteps, settingImageComfyGuidance, settingImageComfyWidth, settingImageComfyHeight,
     settingImageComfyBatch, settingImageComfyTimeout, settingImageComfyApplyDefaults,
-    settingImageModeGeneration, settingImageModeEditing,
+    settingImageEditSdCppBaseUrl, settingImageEditSdCppApiKey, settingImageEditSdCppModel, settingImageEditSdCppNegativePrompt, settingImageEditSdCppWidth, settingImageEditSdCppHeight, settingImageEditSdCppBatch, settingImageEditSdCppSeed, settingImageEditSdCppSteps, settingImageEditSdCppCfgScale, settingImageEditSdCppGuidance, settingImageEditSdCppSamplingMethod, settingImageEditSdCppScheduler, settingImageEditSdCppFlowShift, settingImageEditSdCppExtraArgs, settingImageEditSdCppTimeout, settingImageEditSdCppAutoVaeTiling768,
+    settingImageEditProvider, settingImageEditOpenaiBaseUrl, settingImageEditOpenaiApiKey, settingImageEditOpenaiModel, settingImageEditOpenaiModelsRefresh, settingImageEditOpenrouterBaseUrl, settingImageEditOpenrouterApiKey, settingImageEditOpenrouterModel, settingImageEditOpenrouterModelsRefresh,
     settingImageEditComfyProfile, settingImageEditComfyProfileNew, settingImageEditComfyProfileDuplicate, settingImageEditComfyProfileRename, settingImageEditComfyProfileDelete,
     settingImageEditComfyUrl, settingImageEditComfyWorkflow, settingImageEditComfyBindings, settingImageEditComfyAutodetect,
     settingImageEditComfySeed, settingImageEditComfySteps, settingImageEditComfyGuidance, settingImageEditComfyWidth, settingImageEditComfyHeight,
@@ -4611,6 +4174,37 @@ const renderImageSettingsUI = ()=>{
   const generationActive = mode === 'generation';
   if (imageGenerationSettings) imageGenerationSettings.classList.toggle('hidden', !generationActive);
   if (imageEditingSettings) imageEditingSettings.classList.toggle('hidden', generationActive);
+  const editProvider = ['openai','openrouter','sdcpp'].includes(state.ui.imageEditProvider) ? state.ui.imageEditProvider : 'comfyui';
+  if (settingImageEditProvider) settingImageEditProvider.value = editProvider;
+  if (imageEditOpenaiFields) imageEditOpenaiFields.classList.toggle('hidden', editProvider !== 'openai');
+  if (imageEditSdCppFields) imageEditSdCppFields.classList.toggle('hidden', editProvider !== 'sdcpp');
+  if (settingImageEditSdCppBaseUrl) settingImageEditSdCppBaseUrl.value = String(state.ui.imageEditSdCppBaseUrl || '');
+  if (settingImageEditSdCppApiKey) {
+    if (settingImageEditSdCppApiKey !== document.activeElement) settingImageEditSdCppApiKey.value = String(state.ui.imageEditSdCppApiKey || '');
+    settingImageEditSdCppApiKey.disabled = locked || !String(state.ui.imageEditSdCppBaseUrl || '').trim();
+  }
+  if (settingImageEditSdCppModel) settingImageEditSdCppModel.value = String(state.ui.imageEditSdCppModel || 'sd-cpp-local');
+  if (settingImageEditSdCppNegativePrompt && settingImageEditSdCppNegativePrompt !== document.activeElement) settingImageEditSdCppNegativePrompt.value = String(state.ui.imageEditSdCppNegativePrompt || '');
+  if (settingImageEditSdCppWidth) settingImageEditSdCppWidth.value = String(state.ui.imageEditSdCppWidth ?? 512);
+  if (settingImageEditSdCppHeight) settingImageEditSdCppHeight.value = String(state.ui.imageEditSdCppHeight ?? 512);
+  if (settingImageEditSdCppBatch) settingImageEditSdCppBatch.value = String(state.ui.imageEditSdCppBatch ?? 1);
+  if (settingImageEditSdCppSeed) settingImageEditSdCppSeed.value = String(state.ui.imageEditSdCppSeed ?? -1);
+  if (settingImageEditSdCppSteps) settingImageEditSdCppSteps.value = String(state.ui.imageEditSdCppSteps ?? 20);
+  if (settingImageEditSdCppCfgScale) settingImageEditSdCppCfgScale.value = String(state.ui.imageEditSdCppCfgScale ?? 7);
+  if (settingImageEditSdCppGuidance) settingImageEditSdCppGuidance.value = String(state.ui.imageEditSdCppGuidance ?? 3.5);
+  if (settingImageEditSdCppSamplingMethod) settingImageEditSdCppSamplingMethod.value = String(state.ui.imageEditSdCppSamplingMethod || '');
+  if (settingImageEditSdCppScheduler) settingImageEditSdCppScheduler.value = String(state.ui.imageEditSdCppScheduler || '');
+  if (settingImageEditSdCppFlowShift) settingImageEditSdCppFlowShift.value = String(state.ui.imageEditSdCppFlowShift || '');
+  if (settingImageEditSdCppExtraArgs && settingImageEditSdCppExtraArgs !== document.activeElement) settingImageEditSdCppExtraArgs.value = String(state.ui.imageEditSdCppExtraArgs || '');
+  if (settingImageEditSdCppTimeout) settingImageEditSdCppTimeout.value = String(state.ui.imageEditSdCppTimeout ?? 900);
+  if (settingImageEditSdCppAutoVaeTiling768) settingImageEditSdCppAutoVaeTiling768.checked = state.ui.imageEditSdCppAutoVaeTiling768 !== false;
+  if (settingImageEditOpenaiBaseUrl && settingImageEditOpenaiBaseUrl !== document.activeElement) settingImageEditOpenaiBaseUrl.value = String(state.ui.imageBaseUrl || 'https://api.openai.com/v1');
+  if (settingImageEditOpenaiApiKey && settingImageEditOpenaiApiKey !== document.activeElement) settingImageEditOpenaiApiKey.value = String(state.ui.imageApiKey || '');
+  if (imageEditOpenrouterFields) imageEditOpenrouterFields.classList.toggle('hidden', editProvider !== 'openrouter');
+  if (imageEditComfyFields) imageEditComfyFields.classList.toggle('hidden', editProvider !== 'comfyui');
+  if (settingImageEditOpenrouterBaseUrl && settingImageEditOpenrouterBaseUrl !== document.activeElement) settingImageEditOpenrouterBaseUrl.value = String(state.ui.imageOpenrouterBaseUrl || 'https://openrouter.ai/api/v1');
+  if (settingImageEditOpenrouterApiKey && settingImageEditOpenrouterApiKey !== document.activeElement) settingImageEditOpenrouterApiKey.value = String(state.ui.imageOpenrouterApiKey || '');
+  renderOpenrouterEditModelOptions();
   if (settingImageModeGeneration) {
     settingImageModeGeneration.classList.toggle('active', generationActive);
     settingImageModeGeneration.setAttribute('aria-selected', generationActive ? 'true' : 'false');
@@ -4624,8 +4218,8 @@ const renderImageSettingsUI = ()=>{
 
   const prov = String(state.ui.imageProvider || 'openai');
   renderImageGenerationProviderFields();
-  if (prov === 'openai') maybeFetchOpenaiImageModels(false);
-  if (prov === 'openrouter') maybeFetchOpenrouterImageModels(false);
+  if (prov === 'openai' || (!generationActive && editProvider === 'openai')) maybeFetchOpenaiImageModels(false);
+  if (prov === 'openrouter' || (!generationActive && editProvider === 'openrouter')) maybeFetchOpenrouterImageModels(false);
 
   if (settingImageSdCppBaseUrl) settingImageSdCppBaseUrl.value = String(state.ui.imageSdCppBaseUrl || 'http://127.0.0.1:1234/v1');
   if (settingImageSdCppApiKey && settingImageSdCppApiKey !== document.activeElement) settingImageSdCppApiKey.value = String(state.ui.imageSdCppApiKey || '');
@@ -5237,6 +4831,375 @@ settingVoiceTtsVoice?.addEventListener('change', async ()=>{
 
 
 
+  // Video uses the same paste/profile/binding workflow as Image. No bundled templates.
+  let videoDraft = null, videoOwner = null, videoDraftLocked = null;
+  let videoMode='t2v', videoDrafts={}, orVideoDrafts={}, orVideoCatalogs={}, orVideoCatalogBusy={}, orVideoCatalogErrors={}, orVideoCatalogVersion=0;
+  const videoConfigKey=mode=>mode==='i2v'?'video_i2v_comfyui_config':'video_comfyui_config';
+  const videoStateKey=mode=>mode==='i2v'?'videoI2VConfig':'videoConfig';
+  const orVideoConfigKey=mode=>mode==='i2v'?'video_i2v_openrouter_config':'video_openrouter_config';
+  const orVideoStateKey=mode=>mode==='i2v'?'videoI2VOpenRouter':'videoOpenRouter';
+  const sdVideoDefault=()=>({base_url:'',api_key:'',timeout:1800,frame_mode:'first',output_format:'auto'});
+  const sdVideoNumeric=['width','height','video_frames','fps','seed','steps','cfg_scale','guidance','flow_shift','high_noise_steps','moe_boundary','timeout'];
+  const sdVideoBooleans=['vae_tiling','temporal_tiling'];
+  const sdVideoText=['base_url','api_key','negative_prompt','sampling_method','scheduler','output_format','frame_mode'];
+  const orVideoDefault=()=>({provider:'comfyui',api_key:'',model:'',timeout:1800,frame_mode:'first',sdcpp:sdVideoDefault()});
+  const orVideoDraft=mode=>orVideoDrafts[mode]||(orVideoDrafts[mode]=videoClone(state.ui[orVideoStateKey(mode)]||orVideoDefault()));
+  const videoProvider=()=>orVideoDraft(videoMode).provider||'comfyui';
+  const orVideoKeyReady=c=>!!String(c?.api_key||'').trim();
+  function videoToolsProviderSummary(){
+    return ['t2v','i2v'].filter(isVideoModeConfigured).map(mode=>{
+      const label=mode==='i2v'?'I2V: ':'T2V: ',or=state.ui[orVideoStateKey(mode)];
+      if(or?.provider==='openrouter')return label+'OpenRouter · '+or.model;
+      if(or?.provider==='sdcpp')return label+'stable-diffusion.cpp';
+      const c=state.ui[videoStateKey(mode)],p=c?.profiles?.find(p=>p.id===c.active);
+      return label+'ComfyUI · '+(p?.name||'Video');
+    }).join(' · ');
+  }
+  const orVideoFields={duration:'supported_durations',resolution:'supported_resolutions',aspect_ratio:'supported_aspect_ratios',size:'supported_sizes'};
+  let videoSaveChain = Promise.resolve(), videoSaveVersion = 0;
+  const videoEl = id => document.getElementById(id);
+  const videoLocked = () => !!(state.perms.inheritGlobalImage && String(state.user?.role || 'user') === 'user');
+  const videoClone = value => JSON.parse(JSON.stringify(value));
+  const videoDefaultFields = {seed:'seed',duration:'duration',fps:'fps',ratio:'aspect_ratio',mp:'megapixels',width:'width',height:'height'};
+  const videoBlank = (id,name,src={}) => ({id,name,url:src.url||'',timeout:src.timeout||1800,workflow:null,bindings:[],defaults:{},apply_defaults:false,plan:null});
+  const videoId = () => 'video-'+Date.now()+'-'+Math.random().toString(36).slice(2,8);
+  const currentVideoDraft = () => videoDraft?.profiles?.find(p=>p.id===videoDraft.active);
+  function isVideoModeConfigured(mode) {
+    const or=state.ui[orVideoStateKey(mode)];
+    if(or?.provider==='openrouter')return !!(or.model&&orVideoKeyReady(or));
+    if(or?.provider==='sdcpp')return !!String(or.sdcpp?.base_url||'').trim();
+    const c=state.ui[videoStateKey(mode)],p=c?.profiles?.find(p=>p.id===c.active);
+    return !!(p?.workflow && String(p.url??c.url??'').trim() && p.plan?.bindings?.some(b=>b.param==='prompt') && (mode!=='i2v'||p.plan?.image_ready));
+  }
+  function isVideoConfigured() { return isVideoModeConfigured('t2v')||isVideoModeConfigured('i2v'); }
+  function defaultVideoToolsEnabled() { return !!state.ui.videoAutoEnable && isVideoConfigured(); }
+  const videoStatus = text => { const el=videoEl('video-settings-status'); if(el) el.textContent=text; };
+  function readVideoWorkflowEditor() {
+    const raw=videoEl('setting-video-workflow').value.trim();
+    if(!raw) return null;
+    if(raw.length>1000000) throw new Error('Workflow JSON is too large (maximum 1 MB).');
+    const w=JSON.parse(raw);
+    if(!w||typeof w!=='object'||Array.isArray(w)||Array.isArray(w.nodes)||!Object.values(w).some(n=>['SaveVideo','VHS_VideoCombine'].includes(n?.class_type))) throw new Error('Paste API-format JSON with a video output node.');
+    return w;
+  }
+  function readVideoBindingsEditor() {
+    const raw=videoEl('setting-video-bindings').value.trim();
+    if(!raw) return [];
+    const bindings=JSON.parse(raw);if(!Array.isArray(bindings))throw new Error('Bindings JSON must be an array.');
+    return bindings;
+  }
+  function collectVideoDraft() {
+    const p=currentVideoDraft();if(!p)throw new Error('No active video profile.');
+    const w=readVideoWorkflowEditor(), changed=JSON.stringify(w)!==JSON.stringify(p.workflow??null);
+    let bindings=readVideoBindingsEditor();
+    // Never silently reuse an old plan for a different workflow graph.
+    if(changed && JSON.stringify(bindings)===JSON.stringify(p.bindings||[])) {
+      bindings=[];videoEl('setting-video-bindings').value='';
+    }
+    const defaults={};
+    for(const [suffix,key] of Object.entries(videoDefaultFields)) {
+      const el=videoEl('setting-video-'+suffix);if(el.value==='')continue;
+      if(!el.checkValidity())throw new Error('Invalid default '+key+'.');
+      defaults[key]=suffix==='ratio'?el.value:Number(el.value);
+    }
+    const timeout=videoEl('setting-video-timeout');if(!timeout.value||!timeout.checkValidity())throw new Error('Invalid timeout.');
+    const url=videoEl('setting-video-url');if(url.value&&!url.checkValidity())throw new Error('Invalid ComfyUI server URL.');
+    if(changed||JSON.stringify(bindings)!==JSON.stringify(p.bindings||[]))p.plan=null;
+    Object.assign(p,{workflow:w,bindings,defaults,apply_defaults:videoEl('setting-video-apply-defaults').checked,url:url.value.trim(),timeout:Number(timeout.value)});
+    videoDraft.url=p.url;videoDraft.timeout=p.timeout;
+    return p;
+  }
+  function showVideoWorkflowSummary() {
+    const p=currentVideoDraft(), plan=p?.plan, summary=videoEl('video-profile-summary');
+    const frame=videoEl('video-frame-summary');frame.textContent='';
+    for(const [suffix,key] of Object.entries(videoDefaultFields)){const el=videoEl('setting-video-'+suffix);const unsupported=videoMode==='i2v'&&!!plan&&!plan.bindings?.some(b=>b.param===key);el.disabled=videoLocked()||unsupported;el.title=unsupported?'This workflow has no '+key+' binding.':'';}
+    const fpsField=videoEl('setting-video-fps');fpsField.disabled=fpsField.disabled||plan?.fixed_fps!=null;if(plan?.fixed_fps!=null)fpsField.title=`Fixed ${plan.fixed_fps} FPS in this workflow's timing expression.`;
+    if(!p?.workflow){summary.textContent='Paste a workflow JSON to get started.';return;}
+    if(!plan){summary.textContent='Save or Auto-detect to analyze the workflow.';return;}
+    const keys=[...new Set((plan.bindings||[]).map(b=>b.param))];
+    summary.textContent=(videoMode==='i2v'? (plan.image_ready?`${plan.image_count===2?'First + last frame':'One source image'} · `:'Source image bindings incomplete · '):'')+`Detector: ${plan.detector}${plan.manual?' (manual bindings)':''} · ${Object.keys(p.workflow).length} nodes · ${keys.length?keys.join(', '):'No bindings'}`+(plan.warnings?.length?' — '+plan.warnings.join(' '):'');
+    const values={};
+    for(const b of plan.bindings||[]) { const node=p.workflow[b.selector?.id], key=Array.isArray(b.path)?b.path[1]:String(b.path||'').replace(/^inputs\./,''); const v=node?.inputs?.[key];if(typeof v==='number'||typeof v==='string')values[b.param]=v; }
+    if(plan.fixed_fps!=null)values.fps=plan.fixed_fps;
+    if(values.fps==null&&plan.timing_fps_binding){const b=plan.timing_fps_binding;values.fps=p.workflow[b.selector?.id]?.inputs?.[b.path?.[1]];}
+    if(plan.timing==='direct-4n1'&&Number(values.fps)>0&&Number(values.duration)>0){values.frames=Number(values.duration);values.duration=(values.frames-1)/Number(values.fps);}
+    for(const [suffix,key] of Object.entries(videoDefaultFields)) {
+      const el=videoEl('setting-video-'+suffix);if(suffix!=='ratio')el.placeholder=values[key]!=null?String(values[key]):(key==='seed'?'-1':'Workflow value');
+    }
+    if(plan.timing){
+      const d=Number(p.apply_defaults?(p.defaults?.duration??values.duration):values.duration),f=Number(plan.fixed_fps??(p.apply_defaults?(p.defaults?.fps??values.fps):values.fps));
+      if(d>0&&f>0){
+        if(plan.timing==='h3-17n5'){const n=Math.max(5,Math.round(d*24));frame.textContent=`${n+(5-(n%17)+17)%17} frames · fixed 24 FPS (workflow aligns to 17n+5)`;}
+        else if(plan.timing==='direct-4n1')frame.textContent=`${p.apply_defaults&&(p.defaults?.duration!=null||p.defaults?.fps!=null)?Math.max(5,4*Math.round(d*f/4)+1):values.frames} frames (4n+1)`;
+        else if(plan.timing==='formula-4n1')frame.textContent=`${Math.floor(d*f)+1} frames (floor(duration × FPS) + 1)${Math.floor(d*f)%4?' — duration × FPS must align to 4.':''}`;
+      }
+    }
+    if(plan.ltx_timing){const d=p.apply_defaults?(p.defaults?.duration??values.duration):values.duration,f=p.apply_defaults?(p.defaults?.fps??values.fps):values.fps;if(Number(d)>0&&Number(f)>0){const frames=Number(d)*Number(f);frame.textContent=`${frames+1} frames (duration × FPS + 1)${frames%8?' — duration × FPS must be divisible by 8.':''}`;}}
+  }
+  function renderVideoDraft() {
+    if(!videoDraft||!videoEl('setting-video-profile'))return;
+    const p=currentVideoDraft(),locked=videoLocked();
+    for(const mode of ['t2v','i2v']) {const tab=videoEl('video-mode-'+mode);tab.classList.toggle('active',mode===videoMode);tab.setAttribute('aria-pressed',String(mode===videoMode));}
+    videoEl('video-profile-label').textContent='ComfyUI '+(videoMode==='i2v'?'image-to-video':'text-to-video')+' profile / workflow';
+    videoEl('video-mode-hint').textContent=videoMode==='i2v'?'Animate an uploaded or previously generated chat image. Workflows with first and last frame inputs require two images in that order. Enable Video generation in the chat tools menu.':'Text-to-video with ComfyUI. Enable Video generation in the chat tools menu when needed.';
+    const sel=videoEl('setting-video-profile');sel.replaceChildren();
+    for(const profile of videoDraft.profiles||[]){const opt=document.createElement('option');opt.value=profile.id;opt.textContent=profile.name;sel.appendChild(opt);}
+    sel.value=videoDraft.active||'';
+    videoEl('setting-video-url').value=p?.url??videoDraft.url??'';
+    videoEl('setting-video-timeout').value=String(p?.timeout??videoDraft.timeout??1800);
+    videoEl('setting-video-workflow').value=p?.workflow?JSON.stringify(p.workflow,null,2):'';
+    videoEl('setting-video-bindings').value=p?.bindings?.length?JSON.stringify(p.bindings,null,2):'';
+    for(const [suffix,key] of Object.entries(videoDefaultFields)){const el=videoEl('setting-video-'+suffix);el.value=String(p?.defaults?.[key]??'');if(suffix!=='ratio')el.placeholder=key==='seed'?'-1':'Workflow value';}
+    videoEl('setting-video-apply-defaults').checked=!!p?.apply_defaults;
+    videoEl('video-inherit-note').classList.toggle('hidden',!locked);
+    for(const id of ['setting-video-url','setting-video-timeout','setting-video-profile','setting-video-workflow','setting-video-bindings','setting-video-apply-defaults','video-profile-new','video-profile-duplicate','video-profile-rename','video-profile-delete','video-autodetect','video-settings-save',...Object.keys(videoDefaultFields).map(x=>'setting-video-'+x)]) videoEl(id).disabled=locked;
+    videoEl('video-profile-delete').disabled=locked||videoDraft.profiles.length<2;
+    videoEl('video-profile-new').disabled=locked||videoDraft.profiles.length>=20;
+    videoEl('video-profile-duplicate').disabled=locked||videoDraft.profiles.length>=20;
+    showVideoWorkflowSummary();
+    renderVideoProvider();
+  }
+  function getVideoDraft(mode) {
+    if(videoDrafts[mode])return videoDrafts[mode];
+    const draft=videoClone(state.ui[videoStateKey(mode)]||{});
+    if(!Array.isArray(draft.profiles)||!draft.profiles.length){draft.profiles=[videoBlank('default','ComfyUI',draft)];draft.active='default';}
+    if(!draft.profiles.some(p=>p.id===draft.active))draft.active=draft.profiles[0].id;
+    for(const p of draft.profiles){p.url=p.url??draft.url??'';p.timeout=p.timeout??draft.timeout??1800;}
+    return videoDrafts[mode]=draft;
+  }
+  function renderVideoSettingsUI() {
+    const auto=videoEl('setting-video-auto-enable');
+    if(auto) auto.checked=!!state.ui.videoAutoEnable;
+    if(!state.ui.videoConfig&&!state.ui.videoI2VConfig)return;
+    const owner=state.user?.id??state.user?.username??null;
+    if(!videoDraft||owner!==videoOwner||videoDraftLocked!==videoLocked()){
+      videoDrafts={};orVideoDrafts={};orVideoCatalogs={};orVideoCatalogBusy={};orVideoCatalogErrors={};orVideoCatalogVersion++;videoEl('video-or-jobs').textContent='';videoOwner=owner;videoDraftLocked=videoLocked();videoMode='t2v';videoDraft=getVideoDraft(videoMode);
+    }
+    renderVideoDraft();
+    maybeLoadORVideoModels();
+  }
+  for(const mode of ['t2v','i2v'])videoEl('video-mode-'+mode)?.addEventListener('click',()=>{
+    if(!videoDraft||videoMode===mode)return;
+    try{if(!videoLocked()){if(videoProvider()==='comfyui'){collectVideoDraft();persistVideoDraft();}else{if(videoProvider()==='sdcpp')collectSDVideoDraft();else collectORVideoDraft();persistORVideoDraft(videoMode);}}videoMode=mode;videoDraft=getVideoDraft(mode);renderVideoDraft();videoStatus('');maybeLoadORVideoModels();}
+    catch(e){videoStatus(String(e.message||e));}
+  });
+  function persistVideoDraft() {
+    if(videoLocked()||!videoDraft)return Promise.resolve(false);
+    const draft=videoDraft,mode=videoMode,key=videoConfigKey(mode),saved=videoClone(draft),version=++videoSaveVersion,owner=videoOwner;videoStatus('Saving…');
+    videoSaveChain=videoSaveChain.catch(()=>{}).then(async()=>{
+      try {
+        if(owner!==(state.user?.id??state.user?.username??null)||videoLocked())return false;
+        const result=await api('settings_save',{[key]:saved});
+        if(owner!==videoOwner)return false;
+        const wasConfigured=isVideoConfigured();
+        const cfg=result?.[key]||saved;state.ui[videoStateKey(mode)]=cfg;
+        if(!isVideoConfigured()){
+          if(state.webtools.video){state.webtools.video=false;persistCurrentWebTools();}
+        }else if(!wasConfigured && !state.currentChat?.meta?.webtools){
+          state.webtools.video=defaultVideoToolsEnabled();
+        }
+        renderWebTools();
+        if(videoDrafts[mode]===draft){
+          // Refresh normalized plans only; do not overwrite a textarea being edited.
+          for(const p of draft.profiles){const normalized=cfg.profiles?.find(x=>x.id===p.id);if(normalized&&JSON.stringify(p.workflow)===JSON.stringify(normalized.workflow)&&JSON.stringify(p.bindings||[])===JSON.stringify(saved.profiles.find(x=>x.id===p.id)?.bindings||[]))p.plan=normalized.plan;}
+          if(version===videoSaveVersion&&mode===videoMode&&videoProvider()==='comfyui'){showVideoWorkflowSummary();videoStatus('Saved.');}
+        }
+        return true;
+      }catch(e){if(version===videoSaveVersion&&owner===videoOwner&&mode===videoMode)videoStatus(String(e.message||e));return false;}
+    });return videoSaveChain;
+  }
+  function saveVideoForm(){if(videoLocked())return;try{if(videoProvider()!=='comfyui'){if(videoProvider()==='sdcpp')collectSDVideoDraft();else collectORVideoDraft();return persistORVideoDraft(videoMode);}collectVideoDraft();showVideoWorkflowSummary();return persistVideoDraft();}catch(e){videoStatus(String(e.message||e));}}
+  function videoSetOptions(el,values,value,label='Model default') {
+    el.replaceChildren();const add=(v,t)=>{const o=document.createElement('option');o.value=String(v);o.textContent=String(t);el.appendChild(o);};
+    add('',label);for(const v of values)add(v,v);
+    if(value!=null&&value!==''&&!values.some(v=>String(v)===String(value)))add(value,String(value)+' (saved; verify support)');
+    el.value=String(value??'');
+  }
+  function renderVideoProvider(){
+    const c=orVideoDraft(videoMode),or=c.provider==='openrouter',locked=videoLocked();
+    const provider=videoEl('setting-video-provider');provider.value=c.provider||'comfyui';provider.disabled=locked;
+    const sd=c.provider==='sdcpp';
+    videoEl('video-comfyui-settings').classList.toggle('hidden',or||sd);videoEl('video-openrouter-settings').classList.toggle('hidden',!or);
+    videoEl('video-sdcpp-settings').classList.toggle('hidden',!sd);
+    videoEl('video-or-job-panel').classList.toggle('hidden',!or);
+    if(sd){renderSDVideoDraft();return;}
+    if(!or)return;
+    videoEl('video-mode-hint').textContent=videoMode==='i2v'?'Animate chat images with the OpenRouter Video API.':'Text-to-video with the OpenRouter Video API.';
+    const keyEl=videoEl('setting-video-or-key');if(keyEl!==document.activeElement)keyEl.value=c.api_key||'';keyEl.disabled=locked;
+    const models=orVideoCatalogs[videoMode]||[],model=models.find(m=>m.id===c.model),sel=videoEl('setting-video-or-model');sel.replaceChildren();
+    const add=(id,name)=>{const o=document.createElement('option');o.value=id;o.textContent=name;sel.appendChild(o);};
+    add('','Select a video model');for(const m of models)add(m.id,m.name||m.id);if(c.model&&!model)add(c.model,c.model+' (saved)');sel.value=c.model||'';sel.disabled=locked;
+    const busy=!!orVideoCatalogBusy[videoMode];videoEl('video-or-refresh').disabled=busy||!orVideoKeyReady(c);
+    videoEl('video-or-catalog-status').textContent=busy?'Loading video models…':orVideoCatalogErrors[videoMode]||(models.length?`${models.length} models available`:Array.isArray(orVideoCatalogs[videoMode])?'OpenRouter returned no compatible '+(videoMode==='i2v'?'image-to-video':'text-to-video')+' models. Refresh to retry.':orVideoKeyReady(c)?'Refresh to load available models.':'Enter an API key to load models.');
+    for(const [k,field] of Object.entries(orVideoFields)){
+      const el=videoEl('setting-video-or-'+k),values=Array.isArray(model?.[field])?model[field].filter(v=>k!=='duration'||Number.isInteger(v)&&v>0):[];
+      videoSetOptions(el,values,c[k]);el.disabled=locked||(!values.length&&c[k]==null);
+    }
+    const seed=videoEl('setting-video-or-seed');seed.value=c.seed??'';seed.disabled=locked||(model?.seed!==true&&c.seed==null);
+    const audio=videoEl('setting-video-or-audio');audio.value=c.generate_audio==null?'':String(c.generate_audio);audio.disabled=locked;
+    const frame=videoEl('setting-video-or-frame');videoEl('video-or-frame-field').classList.toggle('hidden',videoMode!=='i2v');frame.value=c.frame_mode||'first';frame.disabled=locked;
+    frame.options[1].disabled=!!model&&!model.supported_frame_images?.includes('last_frame');
+    const timeout=videoEl('setting-video-or-timeout');timeout.value=String(c.timeout||1800);timeout.disabled=locked;
+    videoEl('video-or-pricing').textContent=model?.pricing_skus? 'Pricing (USD, model SKUs): '+Object.entries(model.pricing_skus).map(([k,v])=>`${k}: $${v}`).join(' · '):'';
+  }
+  function renderSDVideoDraft(){
+    const c=orVideoDraft(videoMode).sdcpp||sdVideoDefault(),locked=videoLocked();
+    videoEl('video-mode-hint').textContent=videoMode==='i2v'?'Animate chat images with stable-diffusion.cpp.':'Text-to-video with stable-diffusion.cpp.';
+    videoEl('video-sd-frame-field').classList.toggle('hidden',videoMode!=='i2v');
+    for(const k of [...sdVideoNumeric,...sdVideoText,...sdVideoBooleans]){
+      const el=videoEl('setting-video-sd-'+k);el.value=String(c[k]??sdVideoDefault()[k]??'');el.disabled=locked;
+    }
+  }
+  function collectSDVideoDraft(){
+    const c={};
+    for(const k of [...sdVideoNumeric,...sdVideoText,...sdVideoBooleans]){
+      const el=videoEl('setting-video-sd-'+k),v=el.value;
+      if(!el.checkValidity()||(k==='timeout'&&!v)||(k==='high_noise_steps'&&v==='0'))throw new Error('Invalid SD.cpp setting: '+k);
+      if(sdVideoNumeric.includes(k)){if(v!=='')c[k]=Number(v);}
+      else if(sdVideoBooleans.includes(k)){if(v!=='')c[k]=v==='true';}
+      else c[k]=k==='negative_prompt'?v:v.trim();
+    }
+    orVideoDraft(videoMode).sdcpp=c;return c;
+  }
+  for(const k of [...sdVideoNumeric,...sdVideoText,...sdVideoBooleans])videoEl('setting-video-sd-'+k)?.addEventListener('change',()=>{if(!videoLocked()&&videoProvider()==='sdcpp')saveVideoForm();});
+  function collectORVideoDraft(){
+    const c=orVideoDraft(videoMode);c.model=videoEl('setting-video-or-model').value;
+    const timeout=videoEl('setting-video-or-timeout');if(!timeout.checkValidity()||!timeout.value)throw new Error('Invalid timeout.');c.timeout=Number(timeout.value);
+    for(const k of Object.keys(orVideoFields)){const v=videoEl('setting-video-or-'+k).value;if(v==='')delete c[k];else c[k]=k==='duration'?Number(v):v;}
+    const seed=videoEl('setting-video-or-seed');if(!seed.checkValidity())throw new Error('Invalid seed.');if(seed.value==='')delete c.seed;else c.seed=Number(seed.value);
+    const a=videoEl('setting-video-or-audio').value;if(a==='')delete c.generate_audio;else c.generate_audio=a==='true';
+    c.frame_mode=videoEl('setting-video-or-frame').value||'first';
+    if(c.size&&(c.resolution||c.aspect_ratio))throw new Error('Choose exact size or resolution/aspect ratio, not both.');
+    return c;
+  }
+  function persistORVideoDraft(mode){
+    if(videoLocked())return Promise.resolve(false);
+    const draft=orVideoDraft(mode),saved=videoClone(draft),key=orVideoConfigKey(mode),owner=videoOwner,version=++videoSaveVersion;videoStatus('Saving…');
+    delete saved.api_key;delete saved.key_configured;
+    videoSaveChain=videoSaveChain.catch(()=>{}).then(async()=>{
+      try{
+        if(owner!==(state.user?.id??state.user?.username??null)||videoLocked())return false;
+        const was=isVideoConfigured(),result=await api('settings_save',{[key]:saved});if(owner!==videoOwner)return false;
+        state.ui[orVideoStateKey(mode)]=result?.[key]||{...saved,api_key:state.ui[orVideoStateKey(mode)]?.api_key||''};
+        if(!isVideoConfigured()){if(state.webtools.video){state.webtools.video=false;persistCurrentWebTools();}}
+        else if(!was&&!state.currentChat?.meta?.webtools)state.webtools.video=defaultVideoToolsEnabled();
+        renderWebTools();if(version===videoSaveVersion&&mode===videoMode)videoStatus('Saved.');return true;
+      }catch(e){if(version===videoSaveVersion&&owner===videoOwner&&mode===videoMode)videoStatus(String(e.message||e));return false;}
+    });return videoSaveChain;
+  }
+  function persistORVideoKey(key){
+    if(videoLocked())return Promise.resolve(false);
+    const owner=videoOwner,version=++videoSaveVersion;
+    for(const mode of ['t2v','i2v'])orVideoDraft(mode).api_key=key;
+    orVideoCatalogVersion++;orVideoCatalogs={};orVideoCatalogBusy={};orVideoCatalogErrors={};
+    videoStatus('Saving…');
+    videoSaveChain=videoSaveChain.catch(()=>{}).then(async()=>{
+      try{
+        if(owner!==(state.user?.id??state.user?.username??null)||videoLocked())return false;
+        const was=isVideoConfigured(),result=await api('settings_save',{video_openrouter_api_key:key});if(owner!==videoOwner)return false;
+        for(const mode of ['t2v','i2v']){
+          const k=orVideoStateKey(mode);
+          state.ui[k]=result?.[orVideoConfigKey(mode)]||{...(state.ui[k]||orVideoDefault()),api_key:key};
+        }
+        if(!isVideoConfigured()){if(state.webtools.video){state.webtools.video=false;persistCurrentWebTools();}}
+        else if(!was&&!state.currentChat?.meta?.webtools)state.webtools.video=defaultVideoToolsEnabled();
+        renderWebTools();if(version===videoSaveVersion)videoStatus('Saved.');return true;
+      }catch(e){if(version===videoSaveVersion&&owner===videoOwner)videoStatus(String(e.message||e));return false;}
+    });return videoSaveChain;
+  }
+  async function loadORVideoModels(force=false){
+    const mode=videoMode,owner=videoOwner,c=orVideoDraft(mode),catalogVersion=orVideoCatalogVersion;
+    if(c.provider!=='openrouter'||!orVideoKeyReady(c)||orVideoCatalogBusy[mode]||(!force&&orVideoCatalogs[mode]))return;
+    orVideoCatalogBusy[mode]=true;orVideoCatalogErrors[mode]='';renderVideoProvider();
+    try{await videoSaveChain;if(owner!==videoOwner||catalogVersion!==orVideoCatalogVersion)return;const res=await fetchORCatalog('video_openrouter_models',{mode});if(owner!==videoOwner||catalogVersion!==orVideoCatalogVersion)return;if(!Array.isArray(res?.models))throw new Error('Invalid video model catalog response.');orVideoCatalogs[mode]=res.models;}
+    catch(e){if(owner===videoOwner&&catalogVersion===orVideoCatalogVersion)orVideoCatalogErrors[mode]=String(e.message||e);}
+    finally{if(owner===videoOwner&&catalogVersion===orVideoCatalogVersion){orVideoCatalogBusy[mode]=false;if(mode===videoMode)renderVideoProvider();}}
+  }
+  function maybeLoadORVideoModels(){if(videoProvider()==='openrouter')void loadORVideoModels();}
+  videoEl('setting-video-provider')?.addEventListener('change',async()=>{
+    const el=videoEl('setting-video-provider'),next=el.value,mode=videoMode,previous=videoProvider();if(videoLocked()||next===previous)return;
+    try{if(previous==='comfyui'){collectVideoDraft();persistVideoDraft();}else if(previous==='sdcpp')collectSDVideoDraft();else collectORVideoDraft();
+      orVideoDraft(mode).provider=next;renderVideoDraft();const ok=await persistORVideoDraft(mode);if(ok&&mode===videoMode)maybeLoadORVideoModels();
+    }catch(e){el.value=previous;videoStatus(String(e.message||e));}
+  });
+  videoEl('setting-video-or-key')?.addEventListener('change',async()=>{
+    if(videoLocked())return;
+    const key=videoEl('setting-video-or-key').value.trim(),owner=videoOwner;
+    if(await persistORVideoKey(key)&&owner===videoOwner){renderVideoProvider();if(videoProvider()==='openrouter')await loadORVideoModels();}
+  });
+  videoEl('video-or-refresh')?.addEventListener('click',async()=>{if(!videoLocked()){try{collectORVideoDraft();if(!await persistORVideoDraft(videoMode))return;}catch(e){videoStatus(String(e.message||e));return;}}await loadORVideoModels(true);});
+  videoEl('setting-video-or-model')?.addEventListener('change',()=>{
+    if(videoLocked())return;const c=orVideoDraft(videoMode),next=videoEl('setting-video-or-model').value;
+    // Model-specific defaults must not be blindly carried to a different model.
+    c.model=next;const m=(orVideoCatalogs[videoMode]||[]).find(x=>x.id===next);
+    for(const [k,f] of Object.entries(orVideoFields))if(c[k]!=null&&!m?.[f]?.includes(c[k]))delete c[k];
+    if(m?.seed!==true)delete c.seed;if(!m?.supported_frame_images?.includes('last_frame'))c.frame_mode='first';
+    renderVideoProvider();persistORVideoDraft(videoMode);
+  });
+  for(const k of [...Object.keys(orVideoFields),'seed','audio','frame','timeout'])videoEl('setting-video-or-'+k)?.addEventListener('change',()=>{
+    if(videoLocked())return;
+    if(k==='size'&&videoEl('setting-video-or-size').value){videoEl('setting-video-or-resolution').value='';videoEl('setting-video-or-aspect_ratio').value='';}
+    if((k==='resolution'||k==='aspect_ratio')&&videoEl('setting-video-or-'+k).value)videoEl('setting-video-or-size').value='';
+    saveVideoForm();
+  });
+  videoEl('video-or-jobs-refresh')?.addEventListener('click',async()=>{const el=videoEl('video-or-jobs'),owner=videoOwner;el.textContent='Loading…';try{const r=await api('video_openrouter_jobs');if(owner!==videoOwner)return;el.textContent=(r.jobs||[]).map(j=>`${j.id} · ${j.model} · ${j.mode} · ${j.status} · ${j.created_at}`).join('\n')||'No OpenRouter jobs yet.';}catch(e){if(owner===videoOwner)el.textContent=String(e.message||e);}});
+  videoEl('setting-video-profile')?.addEventListener('change',()=>{
+    const next=videoEl('setting-video-profile').value;
+    try{collectVideoDraft();videoDraft.active=next;renderVideoDraft();persistVideoDraft();}catch(e){videoEl('setting-video-profile').value=videoDraft.active;videoStatus(String(e.message||e));}
+  });
+  videoEl('video-profile-new')?.addEventListener('click',()=>{
+    if(videoLocked()||videoDraft.profiles.length>=20)return;
+    try{const src=collectVideoDraft();const name=window.prompt('Profile name',`ComfyUI ${videoDraft.profiles.length+1}`);if(name===null||!name.trim())return;
+      const p=videoBlank(videoId(),name.trim().slice(0,200),src);videoDraft.profiles.push(p);videoDraft.active=p.id;renderVideoDraft();persistVideoDraft();videoEl('setting-video-workflow').focus();
+    }catch(e){videoStatus(String(e.message||e));}
+  });
+  videoEl('video-profile-duplicate')?.addEventListener('click',()=>{
+    if(videoLocked()||videoDraft.profiles.length>=20)return;
+    try{const src=collectVideoDraft(),p=videoClone(src);p.id=videoId();p.name=(src.name+' copy').slice(0,200);videoDraft.profiles.push(p);videoDraft.active=p.id;renderVideoDraft();persistVideoDraft();}catch(e){videoStatus(String(e.message||e));}
+  });
+  videoEl('video-profile-rename')?.addEventListener('click',()=>{
+    if(videoLocked())return;try{const p=collectVideoDraft(),name=window.prompt('Profile name',p.name);if(name===null||!name.trim())return;p.name=name.trim().slice(0,200);renderVideoDraft();persistVideoDraft();}catch(e){videoStatus(String(e.message||e));}
+  });
+  videoEl('video-profile-delete')?.addEventListener('click',()=>{
+    if(videoLocked()||videoDraft.profiles.length<2||!window.confirm(`Delete ComfyUI profile "${currentVideoDraft()?.name||''}"?`))return;
+    videoDraft.profiles=videoDraft.profiles.filter(p=>p.id!==videoDraft.active);videoDraft.active=videoDraft.profiles[0].id;renderVideoDraft();persistVideoDraft();
+  });
+  videoEl('video-autodetect')?.addEventListener('click',async()=>{
+    if(videoLocked())return;
+    const btn=videoEl('video-autodetect'),mode=videoMode,id=videoDraft.active,raw=videoEl('setting-video-workflow').value.trim();
+    if(!raw){videoStatus('Paste a Workflow JSON first.');return;}
+    try {
+      btn.disabled=true;videoStatus('Analyzing workflow…');
+      const result=await api('comfyui_analyze',{mode:mode==='i2v'?'video_i2v':'video',workflow_json:raw});
+      if(videoMode!==mode||videoDraft.active!==id||videoEl('setting-video-workflow').value.trim()!==raw)return;
+      collectVideoDraft();
+      videoEl('setting-video-bindings').value=JSON.stringify(result.bindings||[],null,2);
+      const p=collectVideoDraft();p.plan=result.plan;showVideoWorkflowSummary();await persistVideoDraft();
+    }catch(e){videoStatus('Auto-detect failed: '+String(e.message||e));}
+    finally{btn.disabled=videoLocked();}
+  });
+  for(const id of ['setting-video-url','setting-video-timeout','setting-video-workflow','setting-video-bindings','setting-video-apply-defaults',...Object.keys(videoDefaultFields).map(x=>'setting-video-'+x)])videoEl(id)?.addEventListener('change',saveVideoForm);
+  videoEl('video-settings-save')?.addEventListener('click',saveVideoForm);
+  videoEl('setting-video-auto-enable')?.addEventListener('change',async()=>{
+    const el=videoEl('setting-video-auto-enable'),status=videoEl('video-auto-enable-status');
+    const owner=state.user?.id,enabled=!!el.checked;
+    el.disabled=true;
+    if(status)status.textContent='Saving…';
+    try{
+      await api('settings_save',{video_auto_enable:enabled?1:0});
+      if(owner!==state.user?.id)return;
+      state.ui.videoAutoEnable=enabled;
+      if(!state.currentChat?.meta?.webtools){state.webtools.video=defaultVideoToolsEnabled();renderWebTools();}
+      if(status)status.textContent='Saved.';
+    }catch(e){
+      if(owner!==state.user?.id)return;
+      if(status)status.textContent=String(e.message||e);
+    }finally{
+      el.checked=!!state.ui.videoAutoEnable;
+      el.disabled=false;
+    }
+  });
+
 const saveImageSettings = async (patch)=>{
   try { await api('settings_save', patch); } catch(_){ /* ignore */ }
 };
@@ -5311,7 +5274,7 @@ settingImageApiKey?.addEventListener('change', async ()=>{
 });
 
 settingImageModel?.addEventListener('change', async ()=>{
-  state.ui.imageModel = String(settingImageModel.value || 'gpt-image-2');
+  state.ui.imageModel = String(settingImageModel.value || 'gpt-image-2.6-sunburst');
   await saveImageSettings({ image_model: state.ui.imageModel });
   renderImageSettingsUI();
 });
@@ -5345,7 +5308,6 @@ settingImageOpenrouterModel?.addEventListener('change', async ()=>{
 });
 
 settingImageOpenrouterModelsRefresh?.addEventListener('click', async ()=>{
-  state.ui.imageOpenrouterModels = [];
   await maybeFetchOpenrouterImageModels(true);
 });
 
@@ -5538,6 +5500,123 @@ settingImageComfyAutodetect?.addEventListener('click', async ()=>{
   }
 });
 
+
+// Save the editing provider independently; shared OpenAI/OpenRouter credentials stay in sync.
+let imageEditSettingsSaveChain = Promise.resolve();
+const saveEditSetting = (patch, apply)=>{
+  imageEditSettingsSaveChain = imageEditSettingsSaveChain.catch(()=>{}).then(async ()=>{
+    try { await api('settings_save', patch); apply(); }
+    catch (ex) { alert('Could not save image editing settings: ' + (ex?.message || String(ex))); }
+    renderImageSettingsUI();
+  });
+  return imageEditSettingsSaveChain;
+};
+settingImageEditProvider?.addEventListener('change', ()=>{
+  const value = ['openai','openrouter','sdcpp'].includes(settingImageEditProvider.value) ? settingImageEditProvider.value : 'comfyui';
+  saveEditSetting({image_edit_provider:value}, ()=>{state.ui.imageEditProvider=value;});
+});
+settingImageEditSdCppBaseUrl?.addEventListener('change', ()=>{
+  const value = String(settingImageEditSdCppBaseUrl.value || '').trim();
+  saveEditSetting({image_edit_sdcpp_base_url:value}, ()=>{state.ui.imageEditSdCppBaseUrl=value;});
+});
+settingImageEditSdCppApiKey?.addEventListener('change', ()=>{
+  const value = String(settingImageEditSdCppApiKey.value || '');
+  if (value !== '********') saveEditSetting({image_edit_sdcpp_api_key:value}, ()=>{state.ui.imageEditSdCppApiKey=value;});
+});
+settingImageEditSdCppModel?.addEventListener('change', ()=>{
+  const value = String(settingImageEditSdCppModel.value || 'sd-cpp-local');
+  saveEditSetting({image_edit_sdcpp_model:value}, ()=>{state.ui.imageEditSdCppModel=value;});
+});
+settingImageEditSdCppNegativePrompt?.addEventListener('change', ()=>{
+  const value = String(settingImageEditSdCppNegativePrompt.value || '');
+  saveEditSetting({image_edit_sdcpp_negative_prompt:value}, ()=>{state.ui.imageEditSdCppNegativePrompt=value;});
+});
+settingImageEditSdCppWidth?.addEventListener('change', ()=>{
+  const value = Math.min(4096, Math.max(64, parseIntSafe(settingImageEditSdCppWidth.value, 512)));
+  saveEditSetting({image_edit_sdcpp_width:value}, ()=>{state.ui.imageEditSdCppWidth=value;});
+});
+settingImageEditSdCppHeight?.addEventListener('change', ()=>{
+  const value = Math.min(4096, Math.max(64, parseIntSafe(settingImageEditSdCppHeight.value, 512)));
+  saveEditSetting({image_edit_sdcpp_height:value}, ()=>{state.ui.imageEditSdCppHeight=value;});
+});
+settingImageEditSdCppBatch?.addEventListener('change', ()=>{
+  const value = Math.min(16, Math.max(1, parseIntSafe(settingImageEditSdCppBatch.value, 1)));
+  saveEditSetting({image_edit_sdcpp_batch:value}, ()=>{state.ui.imageEditSdCppBatch=value;});
+});
+settingImageEditSdCppSeed?.addEventListener('change', ()=>{
+  const value = parseIntSafe(settingImageEditSdCppSeed.value, -1);
+  saveEditSetting({image_edit_sdcpp_seed:value}, ()=>{state.ui.imageEditSdCppSeed=value;});
+});
+settingImageEditSdCppSteps?.addEventListener('change', ()=>{
+  const value = Math.min(250, Math.max(1, parseIntSafe(settingImageEditSdCppSteps.value, 20)));
+  saveEditSetting({image_edit_sdcpp_steps:value}, ()=>{state.ui.imageEditSdCppSteps=value;});
+});
+settingImageEditSdCppCfgScale?.addEventListener('change', ()=>{
+  const value = parseFloatSafe(settingImageEditSdCppCfgScale.value, 7);
+  saveEditSetting({image_edit_sdcpp_cfg_scale:value}, ()=>{state.ui.imageEditSdCppCfgScale=value;});
+});
+settingImageEditSdCppGuidance?.addEventListener('change', ()=>{
+  const value = parseFloatSafe(settingImageEditSdCppGuidance.value, 3.5);
+  saveEditSetting({image_edit_sdcpp_guidance:value}, ()=>{state.ui.imageEditSdCppGuidance=value;});
+});
+settingImageEditSdCppSamplingMethod?.addEventListener('change', ()=>{
+  const value = String(settingImageEditSdCppSamplingMethod.value || '').trim();
+  saveEditSetting({image_edit_sdcpp_sampling_method:value}, ()=>{state.ui.imageEditSdCppSamplingMethod=value;});
+});
+settingImageEditSdCppScheduler?.addEventListener('change', ()=>{
+  const value = String(settingImageEditSdCppScheduler.value || '').trim();
+  saveEditSetting({image_edit_sdcpp_scheduler:value}, ()=>{state.ui.imageEditSdCppScheduler=value;});
+});
+settingImageEditSdCppFlowShift?.addEventListener('change', ()=>{
+  const value = String(settingImageEditSdCppFlowShift.value || '').trim();
+  saveEditSetting({image_edit_sdcpp_flow_shift:value}, ()=>{state.ui.imageEditSdCppFlowShift=value;});
+});
+settingImageEditSdCppExtraArgs?.addEventListener('change', ()=>{
+  const value = String(settingImageEditSdCppExtraArgs.value || '').trim();
+  saveEditSetting({image_edit_sdcpp_extra_args:value}, ()=>{state.ui.imageEditSdCppExtraArgs=value;});
+});
+settingImageEditSdCppTimeout?.addEventListener('change', ()=>{
+  const value = Math.max(30, Math.min(3600, parseIntSafe(settingImageEditSdCppTimeout.value, 900)));
+  saveEditSetting({image_edit_sdcpp_timeout_sec:value}, ()=>{state.ui.imageEditSdCppTimeout=value;});
+});
+settingImageEditSdCppAutoVaeTiling768?.addEventListener('change', ()=>{
+  const value = !!settingImageEditSdCppAutoVaeTiling768.checked;
+  saveEditSetting({image_edit_sdcpp_auto_vae_tiling_768:value ? 1 : 0}, ()=>{state.ui.imageEditSdCppAutoVaeTiling768=value;});
+});
+settingImageEditOpenaiModel?.addEventListener('change', ()=>{
+  const value = String(settingImageEditOpenaiModel.value || '').trim();
+  if (value) saveEditSetting({image_edit_openai_model:value}, ()=>{state.ui.imageEditOpenaiModel=value;});
+});
+settingImageEditOpenaiBaseUrl?.addEventListener('change', ()=>{
+  const value = String(settingImageEditOpenaiBaseUrl.value || '').trim() || 'https://api.openai.com/v1';
+  saveEditSetting({image_base_url:value}, ()=>{state.ui.imageBaseUrl=value; state.ui.imageOpenaiModels=[]; state.ui.imageOpenaiModelsError='';});
+});
+settingImageEditOpenaiApiKey?.addEventListener('change', ()=>{
+  const value = String(settingImageEditOpenaiApiKey.value || '');
+  saveEditSetting({image_api_key:value}, ()=>{state.ui.imageApiKey=value; state.ui.imageOpenaiModels=[]; state.ui.imageOpenaiModelsError='';});
+});
+settingImageEditOpenaiModelsRefresh?.addEventListener('click', async ()=>{
+  await imageEditSettingsSaveChain;
+  state.ui.imageOpenaiModels=[];
+  state.ui.imageOpenaiModelsError='';
+  await maybeFetchOpenaiImageModels(true);
+});
+settingImageEditOpenrouterModel?.addEventListener('change', ()=>{
+  const value = String(settingImageEditOpenrouterModel.value || '').trim();
+  if (value) saveEditSetting({image_edit_openrouter_model:value}, ()=>{state.ui.imageEditOpenrouterModel=value;});
+});
+settingImageEditOpenrouterBaseUrl?.addEventListener('change', ()=>{
+  const value = String(settingImageEditOpenrouterBaseUrl.value || '').trim() || 'https://openrouter.ai/api/v1';
+  saveEditSetting({image_openrouter_base_url:value}, ()=>{state.ui.imageOpenrouterBaseUrl=value; state.ui.imageOpenrouterModels=[];});
+});
+settingImageEditOpenrouterApiKey?.addEventListener('change', ()=>{
+  const value = String(settingImageEditOpenrouterApiKey.value || '');
+  saveEditSetting({image_openrouter_api_key:value}, ()=>{state.ui.imageOpenrouterApiKey=value; state.ui.imageOpenrouterModels=[];});
+});
+settingImageEditOpenrouterModelsRefresh?.addEventListener('click', async ()=>{
+  await imageEditSettingsSaveChain;
+  await maybeFetchOpenrouterImageModels(true);
+});
 
 const saveActiveImageEditComfyProfileFromForm = async ()=>{
   captureImageEditComfyFormIntoActiveProfile();
@@ -6160,6 +6239,7 @@ settingImageEditComfyAutodetect?.addEventListener('click', async ()=>{
   async function renderConnections(){
     const res = await api('conn_list', {});
     state.connections = res.connections || [];
+    for (const c of state.connections) if (c.connection_type==='chatgpt' && !Number(c.reconnect_required) && state.chatgptStatus?.[c.id]==='reconnect_required') delete state.chatgptStatus[c.id];
     state.ui.connectionId = res.selected_connection_id || state.ui.connectionId || '';
 
     state.perms.canCreateConnections = !!res.can_create_connections;
@@ -6178,6 +6258,10 @@ settingImageEditComfyAutodetect?.addEventListener('click', async ()=>{
     connAddBtn?.classList.toggle('hidden', !state.perms.canCreateConnections);
     if (!state.perms.canCreateConnections) connForm?.classList.add('hidden');
 
+    renderConnectionCards();
+  }
+  function renderConnectionCards(){
+    if (!connList) return;
     connList.innerHTML='';
     if (!state.connections.length){
       connEmpty.classList.remove('hidden');
@@ -6187,6 +6271,7 @@ settingImageEditComfyAutodetect?.addEventListener('click', async ()=>{
     for (const it of state.connections){
       const enabled = (it.enabled==null ? 1 : Number(it.enabled)) === 1;
       const isChatgpt = it.connection_type === 'chatgpt';
+      const oauthStatus=isChatgpt?chatgptConnectionStatus(it):'';
       const isClaude = it.connection_type === 'claude';
       const scope = isChatgpt ? 'private' : String(it.scope || '');
       const readonly = !!it.readonly;
@@ -6214,6 +6299,7 @@ settingImageEditComfyAutodetect?.addEventListener('click', async ()=>{
             <span class="key-text" data-id="${it.id}" data-masked="true">${readonly ? '—' : maskKey(it.api_key)}</span>
             ${readonly ? '' : `<button class="key-btn" data-cmd="reveal" data-id="${it.id}">Show</button>`}
           </span>`}
+          ${chatgptStatusText(oauthStatus)?`<div class="muted" style="margin-top:6px">${esc(chatgptStatusText(oauthStatus))}</div>`:''}
           ${it.notes?`<div class="muted" style="margin-top:6px">${esc(it.notes)}</div>`:''}
         </div>
       `;
@@ -9038,6 +9124,7 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
   const searchOn = !!state.webtools?.search;
   const ragOn = !!state.webtools?.rag;
   const imageOn = !!state.webtools?.image;
+  const videoOn = !!state.webtools?.video;
   const documentOn = !!state.webtools?.document;
   const workspaceOn = !!state.webtools?.code_workspace;
   const customSet = enabledCustomTools();
@@ -9045,11 +9132,13 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
   const mcpSet = enabledMcpServers();
   const mcpOn = mcpSet.size > 0;
 
-  const prov = String(state.ui.searchProvider || 'serper');
+  const prov = String(state.ui.searchProvider || 'freeserp');
   const searchConfigured = isSearchConfigured();
-  const imageConfigured = isImageConfigured();
+  const imageGenerationConfigured = isImageConfigured();
+  const imageEditConfigured = isImageEditConfigured();
+  const imageConfigured = imageGenerationConfigured || imageEditConfigured;
 
-  webToolsBtn.classList.toggle('active', webOn || searchOn || ragOn || imageOn || documentOn || workspaceOn || customOn || mcpOn);
+  webToolsBtn.classList.toggle('active', webOn || searchOn || ragOn || imageOn || videoOn || documentOn || workspaceOn || customOn || mcpOn);
   webToolsBtn.classList.toggle('document-active', documentOn);
 
   const webItem = webToolsMenu.querySelector('.webtools-item[data-action="web"]');
@@ -9065,7 +9154,10 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
 
     const sub = searchItem.querySelector('.wt-sub');
     if (sub) {
-      const label = (prov === 'serper') ? 'Serper'
+      const label = (prov === 'freeserp') ? 'FreeSerp (Free Tier)'
+        : (prov === 'firecrawl') ? 'Firecrawl (Free Tier)'
+        : (prov === 'purili') ? 'Purili (Free Tier)'
+        : (prov === 'serper') ? 'Serper'
         : (prov === 'brave') ? 'Brave'
         : (prov === 'exa') ? 'Exa'
         : (prov === 'searchngx') ? 'SearXNG'
@@ -9126,8 +9218,17 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
         : (ip === 'openrouter') ? 'OpenRouter Image Models'
         : (ip === 'sdcpp') ? 'stable-diffusion.cpp'
         : 'OpenAI Image API';
-      sub.textContent = canUse ? label : 'Configure in Settings → Image';
+      const editLabel = state.ui.imageEditProvider === 'openai' ? 'OpenAI Image API' : state.ui.imageEditProvider === 'openrouter' ? 'OpenRouter' : state.ui.imageEditProvider === 'sdcpp' ? 'stable-diffusion.cpp' : 'ComfyUI';
+      sub.textContent = !canUse ? 'Configure in Settings → Image' : imageGenerationConfigured ? label + (imageEditConfigured ? ` · Edit: ${editLabel}` : '') : `Edit: ${editLabel}`;
     }
+  }
+  const videoItem = webToolsMenu.querySelector('.webtools-item[data-action="video"]');
+  if(videoItem){
+    const configured=isVideoConfigured();
+    videoItem.classList.toggle('active',videoOn && configured);
+    videoItem.toggleAttribute('disabled',!configured);videoItem.classList.toggle('disabled',!configured);
+    const sub=videoItem.querySelector('.wt-sub');
+    if(sub)sub.textContent=configured?videoToolsProviderSummary():'Configure in Settings → Video';
   }
   const workspaceItem = webToolsMenu.querySelector('.webtools-item[data-action="code-workspace-toggle-menu"]');
   if (workspaceItem) {
@@ -9235,6 +9336,7 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
       rag: !!state.webtools.rag,
       rag_mode: normalizeChatRagMode(state.webtools.rag_mode),
       image: !!state.webtools.image,
+      video: !!state.webtools.video,
       document: !!state.webtools.document,
       code_workspace: !!state.webtools.code_workspace,
       workspace_id: String(state.webtools.workspace_id || ''),
@@ -9373,6 +9475,9 @@ on('click', '.user-card [data-cmd]', async (e, btn)=>{
   } else if (action === 'image') {
     if (item.hasAttribute('disabled')) return;
     state.webtools.image = !state.webtools.image;
+  } else if (action === 'video') {
+    if (item.hasAttribute('disabled')) return;
+    state.webtools.video = !state.webtools.video;
   } else if (action === 'document') {
     state.webtools.document = !state.webtools.document;
   } else {
@@ -12161,1693 +12266,8 @@ document.addEventListener('paste', (e)=>{
     return Math.max(1, Math.ceil(s.length / 4));
   };
 
-// ---------- Minimal Mermaid (flowchart) -> inline SVG renderer (client-side, no deps) ----------
-/*
-  Goal: "good enough" flowchart subset that LLMs often output.
-  Supported:
-  - graph/flowchart TB/TD/LR/RL
-  - edges: -->, -.->, ==>
-  - optional edge labels: -->|label|
-  - nodes: A[txt], B{txt}, C(txt), plus optional :::class suffix (ignored)
-  - ignores directives: classDef/class/style/linkStyle/subgraph/end/click + init blocks
-  Render: inline SVG (no external libs). Layout is a simple layered layout (DAG-ish) with back-edge routing.
-*/
+  const { mermaidToSvg, scheduleFitMermaid } = initMermaid();
 
-const __mmdTextMeasurer = (() => {
-  const c = document.createElement('canvas');
-  const ctx = c.getContext('2d');
-  // Keep this in sync with CSS (svg.mmd .mmd-label)
-  ctx.font = '600 14px system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif';
-  const ctxSmall = c.getContext('2d'); // same canvas, different font set on demand
-  return {
-    measure: (s, font) => {
-      try{
-        if(font) ctx.font = font;
-        const w = ctx.measureText(String(s||'')).width || 0;
-        return w;
-      }catch(_){
-        return (String(s||'').length || 0) * 7;
-      }
-    }
-  };
-})();
-
-function mermaidToSvg(src){
-  const raw = String(src||'');
-  // detect diagram type (minimal subset)
-  const first = raw.replace(/\r\n/g,'\n')
-    .split('\n')
-    .map(l=>l.trim())
-    .find(l=>l && !l.startsWith('%%')) || '';
-
-  if(/^pie\b/i.test(first)){
-    const pie = parseMermaidPie(raw);
-    if(!pie || !pie.items || pie.items.length===0) throw new Error('empty');
-    return renderPieSvg(pie);
-  }
-
-  const parsed = parseMermaidFlowchart(raw);
-  if(!parsed || !parsed.nodes || parsed.nodes.size===0) throw new Error('empty');
-  const laid = layoutFlowchart(parsed);
-  return renderFlowchartSvg(laid);
-}
-
-function escSvg(s){
-  return String(s ?? '')
-    .replace(/&/g,'&amp;')
-    .replace(/</g,'&lt;')
-    .replace(/>/g,'&gt;')
-    .replace(/"/g,'&quot;')
-    .replace(/'/g,'&#39;');
-}
-
-function splitStatements(line){
-  const out = [];
-  let cur = '';
-  let q = null;
-  for(let i=0;i<line.length;i++){
-    const ch = line[i];
-    if(q){
-      cur += ch;
-      if(ch === q && line[i-1] !== '\\') q = null;
-      continue;
-    }
-    if(ch === '"' || ch === "'"){ q = ch; cur += ch; continue; }
-    if(ch === ';'){
-      if(cur.trim()) out.push(cur.trim());
-      cur = '';
-      continue;
-    }
-    cur += ch;
-  }
-  if(cur.trim()) out.push(cur.trim());
-  return out;
-}
-
-
-// -------- Mermaid (minimal subset) PIE -> inline SVG (client-side, no deps) --------
-function parseMermaidPie(src){
-  const raw = String(src||'').replace(/\r\n/g,'\n');
-  const lines = raw.split('\n');
-  let headerIdx = -1;
-  for(let i=0;i<lines.length;i++){
-    const t = lines[i].trim();
-    if(!t || t.startsWith('%%')) continue;
-    headerIdx = i; break;
-  }
-  if(headerIdx < 0) return null;
-  const head = lines[headerIdx].trim();
-  if(!/^pie\b/i.test(head)) return null;
-
-  let title = '';
-  let showData = false;
-  const toks = head.split(/\s+/).filter(Boolean);
-  for(let i=1;i<toks.length;i++){
-    const tk = toks[i].toLowerCase();
-    if(tk === 'showdata') showData = true;
-    if(tk === 'title'){
-      title = toks.slice(i+1).join(' ');
-      break;
-    }
-  }
-
-  const items = [];
-  for(let i=headerIdx+1;i<lines.length;i++){
-    let t = lines[i].trim();
-    if(!t || t.startsWith('%%')) continue;
-    if(/^(?:classDef|class|style|linkStyle|subgraph|end|click)\b/i.test(t)) continue;
-    if(t.endsWith(';')) t = t.slice(0,-1).trim();
-
-    // "Label" : 45   OR  Label : 45
-    let m = t.match(/^"([^"]+)"\s*:\s*([-+]?\d+(?:\.\d+)?)\s*$/);
-    if(!m) m = t.match(/^([^":]+?)\s*:\s*([-+]?\d+(?:\.\d+)?)\s*$/);
-    if(!m) continue;
-
-    const label = String(m[1]).trim();
-    const val = Number(m[2]);
-    if(!Number.isFinite(val)) continue;
-    items.push({ label, value: val });
-  }
-
-  return { type:'pie', title, showData, items };
-}
-
-function renderPieSvg(pie){
-  const items = (pie?.items || []).filter(it => Number.isFinite(it.value) && it.value > 0);
-  if(items.length === 0) throw new Error('empty');
-
-  const sum = items.reduce((a,b)=>a + b.value, 0);
-  const title = String(pie?.title || '').trim();
-
-  // Dark-ish palette (works on dark background)
-  const palette = [
-    '#14090c', '#4a1233', '#2f4650', '#4b331e', '#203244', '#4a245c',
-    '#1b4f72', '#7d6608', '#6e2c00', '#196f3d'
-  ];
-
-  const titleFont = '700 34px system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif';
-  const legendFont = '600 18px system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif';
-  const pctFont    = '700 20px system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif';
-
-  const pad = 26;
-  const r = 200;
-  const box = 16;
-  const gap = 10;
-  const rowH = 26;
-  const titleH = title ? 54 : 18;
-
-  const normLabel = (s)=> String(s||'')
-    .replace(/<br\s*\/?\s*>/gi,' ')
-    .replace(/\s+/g,' ')
-    .trim();
-
-  let maxLegendW = 0;
-  for(const it of items){
-    const w = __mmdTextMeasurer.measure(normLabel(it.label), legendFont);
-    maxLegendW = Math.max(maxLegendW, w);
-  }
-
-  const legendW = (maxLegendW > 0 ? (box + gap + maxLegendW) : 0);
-  const legendSpace = legendW ? (40 + legendW) : 0;
-
-  const vbW = Math.ceil(pad*2 + r*2 + legendSpace);
-  const vbH = Math.ceil(pad*2 + titleH + r*2);
-
-  const cx = pad + r;
-  const cy = pad + titleH + r;
-  const legendX = cx + r + 40;
-  const legendY0 = cy - ((items.length-1) * rowH)/2;
-
-  let ang = -Math.PI/2;
-  const slices = items.map((it,i)=>{
-    const frac = it.value / sum;
-    const a0 = ang;
-    const a1 = ang + frac * Math.PI * 2;
-    ang = a1;
-
-    const x0 = cx + r * Math.cos(a0);
-    const y0 = cy + r * Math.sin(a0);
-    const x1 = cx + r * Math.cos(a1);
-    const y1 = cy + r * Math.sin(a1);
-    const large = (a1 - a0) > Math.PI ? 1 : 0;
-    const d = `M ${cx} ${cy} L ${x0} ${y0} A ${r} ${r} 0 ${large} 1 ${x1} ${y1} Z`;
-    const col = palette[i % palette.length];
-
-    // percentage label
-    const mid = (a0 + a1) / 2;
-    const tx = cx + (r * 0.67) * Math.cos(mid);
-    const ty = cy + (r * 0.67) * Math.sin(mid);
-    const pct = Math.round(frac * 100);
-    const pctText = pct ? (pct + '%') : '';
-
-    return (
-      `<path class="mmd-pie-slice" d="${d}" fill="${col}" stroke="rgba(0,0,0,.65)" stroke-width="2"></path>` +
-      (pctText ? `<text class="mmd-pie-percent" x="${tx}" y="${ty}" text-anchor="middle" dominant-baseline="central">${escSvg(pctText)}</text>` : '')
-    );
-  }).join('');
-
-  const titleSvg = title
-    ? `<text class="mmd-pie-title" x="${vbW/2}" y="${pad + 18}" text-anchor="middle" dominant-baseline="central">${escSvg(title)}</text>`
-    : '';
-
-  const legendSvg = legendW ? (
-    '<g class="mmd-pie-legend">' +
-    items.map((it,i)=>{
-      const y = legendY0 + i*rowH;
-      const col = palette[i % palette.length];
-      const lab = normLabel(it.label);
-      return (
-        `<rect class="mmd-pie-legend-swatch" x="${legendX}" y="${y - box/2}" width="${box}" height="${box}" rx="2" ry="2" fill="${col}" stroke="rgba(0,0,0,.65)" stroke-width="1"></rect>` +
-        `<text class="mmd-pie-legend-text" x="${legendX + box + gap}" y="${y}" dominant-baseline="central">${escSvg(lab)}</text>`
-      );
-    }).join('') +
-    '</g>'
-  ) : '';
-
-  const svg =
-`<svg class="mmd mmd-pie" xmlns="http://www.w3.org/2000/svg"
-  width="${vbW}" height="${vbH}"
-  data-vbw="${vbW}" data-vbh="${vbH}"
-  viewBox="0 0 ${vbW} ${vbH}"
-  preserveAspectRatio="xMidYMid meet" role="img" aria-label="Pie chart">
-  <style>
-    .mmd-pie-title{font: ${titleFont};}
-    .mmd-pie-percent{font: ${pctFont};}
-    .mmd-pie-legend-text{font: ${legendFont};}
-  </style>
-  ${titleSvg}
-  ${slices}
-  ${legendSvg}
-</svg>`;
-
-  return svg;
-}
-
-function parseMermaidFlowchart(src){
-  const raw = String(src||'').replace(/\r\n/g,'\n');
-  const lines0 = raw.split('\n');
-
-  let dir = 'TB';
-  const nodes = new Map(); // id -> {id,label,shape,_order}
-  const edges = [];
-  const order = [];
-
-  const ops = ['-.->','-->','==>'];
-  let lastId = null; // continuation lines like "--> B" use the previous endpoint
-
-  const normId = (id)=> String(id||'').trim();
-
-  const autoNodeIdFromLabel = (label)=>{
-    const s = String(label||'').trim();
-    // FNV-1a 32-bit hash (stable id for "loose" labels like: Nicht schwanger)
-    let h = 2166136261;
-    for(let i=0;i<s.length;i++){
-      h ^= s.charCodeAt(i);
-      h = Math.imul(h, 16777619);
-    }
-    const hex = (h >>> 0).toString(16);
-    let slug = s.toLowerCase()
-      .replace(/<br\s*\/?>/gi,' ')
-      .replace(/[^a-z0-9]+/g,'_')
-      .replace(/^_+|_+$/g,'')
-      .slice(0,24);
-    if(!slug) slug = 'n';
-    return slug + '_' + hex;
-  };
-
-
-  const remember = (id)=>{
-    if(!nodes.has(id)) order.push(id);
-  };
-
-  const cleanEndpoint = (s)=>{
-    // remove class suffixes like :::foo
-    return String(s||'').trim().replace(/:::\s*[A-Za-z0-9_\-:]+(\s+:::\s*[A-Za-z0-9_\-:]+)*\s*$/,'').trim();
-  };
-
-  const stripOuterParens = (s)=>{
-    s = String(s||'').trim();
-    if(s.startsWith('(') && s.endsWith(')') && !s.includes('[') && !s.includes('{')){
-      return s.slice(1,-1).trim();
-    }
-    return s;
-  };
-
-  const upsertNode = (id, label, shape)=>{
-    id = normId(id);
-    if(!id) return null;
-    remember(id);
-    const prev = nodes.get(id) || { id, label:id, shape:'rect', _order: order.length-1 };
-    const next = { ...prev };
-    if(label != null){
-      let t = String(label).trim();
-      if((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))){
-        t = t.slice(1,-1);
-      }
-      next.label = t;
-    }
-    if(shape) next.shape = shape;
-    next._order = prev._order;
-    nodes.set(id, next);
-    return next;
-  };
-
-  const parseEndpoint = (s)=>{
-    s = cleanEndpoint(stripOuterParens(s));
-    if(!s) return null;
-
-    const idm = s.match(/^([A-Za-z0-9_:\-]+)\s*(.*)$/);
-    if(!idm) return null;
-    const id = idm[1];
-    let rest = (idm[2]||'').trim();
-    if(!rest){
-      return upsertNode(id, nodes.get(id)?.label ?? id, nodes.get(id)?.shape ?? 'rect');
-    }
-
-    const first = rest[0];
-    let close = '';
-    let shape = 'rect';
-    if(first==='['){ close = ']'; shape='rect'; }
-    else if(first==='{'){ close = '}'; shape='diamond'; }
-    else if(first==='('){ close = ')'; shape='round'; }
-    else{
-      // Heuristic (LLM-friendly): treat multi-word bare endpoints like "Nicht schwanger" as a single node label.
-      const fullLabel = (id + ' ' + rest).trim();
-      const autoId = autoNodeIdFromLabel(fullLabel);
-      return upsertNode(autoId, fullLabel, nodes.get(autoId)?.shape ?? 'rect');
-    }
-
-    let label = '';
-    let q = null;
-    for(let i=1;i<rest.length;i++){
-      const ch = rest[i];
-      if(q){
-        label += ch;
-        if(ch === q && rest[i-1] !== '\\') q = null;
-        continue;
-      }
-      if(ch === '"' || ch === "'"){ q = ch; label += ch; continue; }
-      if(ch === close){
-        let full = label.trim();
-        const tail = String(rest.slice(i+1) || '').trim();
-        if(tail){
-          // Common LLM mistake: E[Title]<br>More text (outside brackets). Treat as part of the label.
-          if(/^<br\s*\/?>/i.test(tail)){
-            const more = tail.replace(/<br\s*\/?>/gi, '\n').trim();
-            if(more) full = (full ? (full + '\n' + more) : more);
-          }
-        }
-        return upsertNode(id, full, shape);
-      }
-      label += ch;
-    }
-
-    return upsertNode(id, nodes.get(id)?.label ?? id, nodes.get(id)?.shape ?? 'rect');
-  };
-
-  const findEdgeOp = (line, startAt=0)=>{
-    // find -->, -.->, ==> outside quotes/brackets
-    let q=null;
-    let depth=0;
-    for(let i=startAt;i<line.length;i++){
-      const ch=line[i];
-      if(q){
-        if(ch===q && line[i-1]!=='\\') q=null;
-        continue;
-      }
-      if(ch==='"' || ch==="'"){ q=ch; continue; }
-      if(ch==='['||ch==='{'||ch==='(') depth++;
-      if(ch===']'||ch==='}'||ch===')') depth=Math.max(0,depth-1);
-      if(depth) continue;
-      for(const op of ops){
-        if(line.startsWith(op,i)) return { i, op };
-      }
-    }
-    return null;
-  };
-
-  const splitEndpointToken = (s)=>{
-    // returns { token, rest } where rest begins with the next edge op (or empty)
-    let q=null;
-    let depth=0;
-    for(let i=0;i<s.length;i++){
-      const ch=s[i];
-      if(q){
-        if(ch===q && s[i-1]!=='\\') q=null;
-        continue;
-      }
-      if(ch==='"' || ch==="'"){ q=ch; continue; }
-      if(ch==='['||ch==='{'||ch==='(') depth++;
-      if(ch===']'||ch==='}'||ch===')') depth=Math.max(0,depth-1);
-      if(depth) continue;
-      for(const op of ops){
-        if(s.startsWith(op,i)){
-          return { token: s.slice(0,i).trim(), rest: s.slice(i).trim() };
-        }
-      }
-    }
-    return { token: s.trim(), rest: '' };
-  };
-
-  const parseEdgeChain = (stmt)=>{
-    const src = String(stmt||'');
-    const hit0 = findEdgeOp(src, 0);
-    if(!hit0) return false;
-
-    let s = src.trim();
-    let fromId = null;
-    let chainPreLabel = null; // supports: A -- "label" --> B and continuation lines
-
-    // Continuation line? (starts with an op)
-    let startsWithOp = false;
-    for(const op of ops){
-      if(s.startsWith(op)) { startsWithOp = true; break; }
-    }
-
-    if(startsWithOp){
-      if(!lastId) return true; // can't attach; treat as handled
-      fromId = lastId;
-    }else{
-      const hit = findEdgeOp(s, 0);
-      let leftTok = s.slice(0, hit.i).trim();
-
-      // Support Mermaid-style edge labels before the arrow:
-      //   A -- "label" --> B
-      //   -- "label" --> B   (continuation from previous node)
-      // We treat the label as the label for the following arrow op.
-      let preLabel = null;
-      let endpointTok = leftTok;
-
-      const pre = leftTok.match(/^(.*?)(?:\s+|^)--\s*(?:(?:"([^"]*)")|(?:'([^']*)')|([^]*?))\s*$/);
-      if(pre){
-        endpointTok = String(pre[1]||'').trim();
-        preLabel = String(pre[2]||pre[3]||pre[4]||'').trim();
-      }
-
-      if(endpointTok){
-        const a = parseEndpoint(endpointTok);
-        if(a) fromId = a.id;
-      }else{
-        if(lastId) fromId = lastId; // continuation
-      }
-
-      if(preLabel) chainPreLabel = preLabel;
-
-      s = s.slice(hit.i).trim(); // now begins with op
-      if(!fromId) return true;
-    }
-
-    while(s){
-      // swallow leading whitespace
-      s = s.trimStart();
-      let op = null;
-      for(const o of ops){
-        if(s.startsWith(o)) { op = o; break; }
-      }
-      if(!op) break;
-      s = s.slice(op.length).trim();
-
-      // optional |label|
-      let elabel = '';
-      if(s.startsWith('|')){
-        let q=null;
-        let j=1;
-        for(; j<s.length; j++){
-          const ch = s[j];
-          if(q){
-            if(ch===q && s[j-1] !== '\\') q=null;
-            continue;
-          }
-          if(ch==='"' || ch==="'"){ q=ch; continue; }
-          if(ch==='|') break;
-        }
-        if(j<s.length && s[j]==='|'){
-          elabel = s.slice(1,j).trim();
-          s = s.slice(j+1).trim();
-        }
-      }
-
-      // if no |label| was provided, fall back to a pre-arrow label (A -- label --> B)
-      if(!elabel && chainPreLabel){
-        elabel = chainPreLabel;
-        chainPreLabel = null; // only applies to the next edge
-      }
-
-      const spl = splitEndpointToken(s);
-      const rightTok = spl.token;
-      s = spl.rest;
-
-      const b = parseEndpoint(rightTok);
-      if(!b){
-        // even if we can't parse a node, stop the chain
-        break;
-      }
-
-      edges.push({
-        from: fromId,
-        to: b.id,
-        style: op === '-.->' ? 'dashed' : (op === '==>' ? 'thick' : 'solid'),
-        label: elabel
-      });
-
-      fromId = b.id;
-      lastId = b.id;
-    }
-
-    return true;
-  };
-
-  for(const rawLine of lines0){
-    const line0 = String(rawLine||'');
-    const line = line0.trim();
-    if(!line){ lastId = null; continue; }
-
-    // Comments + init
-    if(line.startsWith('%%')) continue;
-
-    for(const stmt0 of splitStatements(line0.trim())){
-      let stmt = stmt0.replace(/;+\s*$/,'').trim();
-      if(!stmt) continue;
-
-      const header = stmt.match(/^(graph|flowchart)\s+([A-Za-z]{2})\b/i);
-      if(header){
-        dir = header[2].toUpperCase();
-        continue;
-      }
-
-      // ignore common directives (LLMs love sprinkling these)
-      if(/^(classDef|class|style|linkStyle|click|subgraph|end|direction)\b/i.test(stmt)){
-        continue;
-      }
-
-      if(parseEdgeChain(stmt)) continue;
-
-      const n = parseEndpoint(stmt);
-      if(n) lastId = n.id;
-    }
-  }
-
-  return { dir, nodes, edges, order };
-}
-
-function layoutFlowchart(g){
-  const dir = (g.dir || 'TB').toUpperCase();
-  const isLR = (dir === 'LR' || dir === 'RL');
-
-  const nodesArr = Array.from(g.nodes.values()).sort((a,b)=> (a._order??0) - (b._order??0));
-
-  const adj = new Map();
-  const radj = new Map();
-  for(const n of nodesArr){ adj.set(n.id, []); radj.set(n.id, []); }
-
-  for(const e of g.edges){
-    if(!adj.has(e.from)) adj.set(e.from, []);
-    if(!radj.has(e.to)) radj.set(e.to, []);
-    adj.get(e.from).push(e.to);
-    radj.get(e.to).push(e.from);
-  }
-
-  // Back-edge detection (cycles) via DFS
-  const state = new Map(); // 0=unseen,1=visiting,2=done
-  const back = new Set();  // "from->to"
-  const dfs = (u)=>{
-    state.set(u,1);
-    for(const v of (adj.get(u)||[])){
-      const st = state.get(v)||0;
-      if(st===0) dfs(v);
-      else if(st===1) back.add(u+'->'+v);
-    }
-    state.set(u,2);
-  };
-  for(const n of nodesArr){
-    if((state.get(n.id)||0)===0) dfs(n.id);
-  }
-
-  // ---- Node sizing (real-ish text measurement + wrapping)
-  const FONT_MAIN = '600 14px system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif';
-  const LINE_H = 18;
-  const PAD_X = 22;
-  const PAD_Y = 16;
-  const MIN_W = 104;
-  const MAX_W = 520;
-  const MAX_TEXT_W = 240; // target wrap width
-  const MIN_H_RECT = 44;
-  const MIN_H_DIA  = 68;
-
-  const measure = (s, font)=> __mmdTextMeasurer.measure(s, font || FONT_MAIN);
-
-  const hardWrapWord = (word, maxW)=>{
-    const chars = Array.from(String(word||''));
-    const out = [];
-    let cur='';
-    for(const ch of chars){
-      const t = cur + ch;
-      if(cur && measure(t, FONT_MAIN) > maxW){
-        out.push(cur);
-        cur = ch;
-      }else cur = t;
-    }
-    if(cur) out.push(cur);
-    return out.length ? out : [''];
-  };
-
-  const wrapText = (label)=>{
-    const raw = String(label ?? '').trim();
-    if(!raw) return [''];
-    const parts = raw.replace(/<br\s*\/?>/gi, '\n').split('\n');
-    const lines = [];
-    for(const part0 of parts){
-      const part = String(part0||'').trim();
-      if(!part){ lines.push(''); continue; }
-      const words = part.split(/\s+/).filter(Boolean);
-      let cur = '';
-      for(const w of words){
-        const cand = cur ? (cur + ' ' + w) : w;
-        if(measure(cand, FONT_MAIN) <= MAX_TEXT_W){
-          cur = cand;
-        }else{
-          if(cur) lines.push(cur);
-          if(measure(w, FONT_MAIN) > MAX_TEXT_W){
-            const chunks = hardWrapWord(w, MAX_TEXT_W);
-            for(let i=0;i<chunks.length;i++){
-              if(i===chunks.length-1) cur = chunks[i];
-              else lines.push(chunks[i]);
-            }
-          }else{
-            cur = w;
-          }
-        }
-      }
-      if(cur) lines.push(cur);
-    }
-    return lines.length ? lines : [''];
-  };
-
-  const measureNode = (label, shape)=>{
-    const lines = wrapText(label);
-    let maxLineW = 0;
-    for(const l of lines) maxLineW = Math.max(maxLineW, measure(l, FONT_MAIN));
-
-    let w = Math.max(MIN_W, Math.min(MAX_W, maxLineW + PAD_X));
-    let h = Math.max(MIN_H_RECT, Math.min(280, (lines.length * LINE_H) + PAD_Y));
-
-    if(shape === 'diamond'){
-      h = Math.max(MIN_H_DIA, h);
-      w = Math.max(w, Math.min(MAX_W, h * 1.55));
-      w = Math.max(w, 160);
-    }
-
-    return { w, h, lines };
-  };
-
-  const nodeMeta = new Map();
-  for(const n of nodesArr){
-    nodeMeta.set(n.id, measureNode(n.label, n.shape));
-  }
-
-  // ---- Layering (ignore back-edges)
-  const indeg = new Map(nodesArr.map(n=>[n.id,0]));
-  for(const e of g.edges){
-    if(back.has(e.from+'->'+e.to)) continue;
-    indeg.set(e.to, (indeg.get(e.to)||0) + 1);
-  }
-  const q = [];
-  for(const [id,d] of indeg.entries()) if(d===0) q.push(id);
-  q.sort((a,b)=> (g.nodes.get(a)?._order??0) - (g.nodes.get(b)?._order??0));
-
-  const topo = [];
-  while(q.length){
-    const u = q.shift();
-    topo.push(u);
-    for(const v of (adj.get(u)||[])){
-      if(back.has(u+'->'+v)) continue;
-      indeg.set(v, (indeg.get(v)||0) - 1);
-      if(indeg.get(v)===0){
-        q.push(v);
-        q.sort((a,b)=> (g.nodes.get(a)?._order??0) - (g.nodes.get(b)?._order??0));
-      }
-    }
-  }
-
-  // Longest-path ranks (topo order)
-  const layer = new Map(nodesArr.map(n=>[n.id,0]));
-  for(const u of topo){
-    const lu = layer.get(u)||0;
-    for(const v of (adj.get(u)||[])){
-      if(back.has(u+'->'+v)) continue;
-      layer.set(v, Math.max(layer.get(v)||0, lu+1));
-    }
-  }
-
-  let maxL = 0;
-  for(const n of nodesArr) maxL = Math.max(maxL, layer.get(n.id)||0);
-  const layers = Array.from({length:maxL+1}, ()=>[]);
-  for(const n of nodesArr){
-    const L = layer.get(n.id)||0;
-    layers[L].push(n.id);
-  }
-
-  // ---- Placement
-  const PAD = 28;
-
-  if(isLR){
-    const GAP_Y = 46;
-    const GAP_X = 110;
-
-    const colW = layers.map(ids=>{
-      let mw = 0;
-      for(const id of ids) mw = Math.max(mw, nodeMeta.get(id).w);
-      return mw || MIN_W;
-    });
-
-    const colH = layers.map(ids=>{
-      let h = 0;
-      for(let i=0;i<ids.length;i++){
-        h += nodeMeta.get(ids[i]).h;
-        if(i) h += GAP_Y;
-      }
-      return h || MIN_H_RECT;
-    });
-
-    const totalH = Math.max(...colH, 160) + PAD*2;
-    let x = PAD;
-    const pos = new Map();
-
-    for(let li=0; li<layers.length; li++){
-      const ids = layers[li];
-      const cw = colW[li];
-      const ch = colH[li];
-      const cx = x + cw/2;
-      let y = (totalH - ch)/2;
-
-      for(const id of ids){
-        const m = nodeMeta.get(id);
-        const cy = y + m.h/2;
-        pos.set(id, { x:cx, y:cy, w:m.w, h:m.h, layer:li });
-        y += m.h + GAP_Y;
-      }
-
-      x += cw + GAP_X;
-    }
-
-    const totalW = (x - GAP_X) + PAD;
-
-    // Nicer look: single source in first column sits between its children.
-    if(layers[0] && layers[0].length===1){
-      const id = layers[0][0];
-      const outs = (adj.get(id)||[]).filter(v=>!back.has(id+'->'+v));
-      const ys = outs.map(v=>pos.get(v)?.y).filter(Number.isFinite);
-      if(ys.length){
-        pos.get(id).y = ys.reduce((a,b)=>a+b,0) / ys.length;
-      }
-    }
-
-    // Mirror for RL
-    if(dir === 'RL'){
-      for(const [id,p] of pos.entries()){
-        pos.set(id, { ...p, x: (totalW - p.x) });
-      }
-    }
-
-    return { dir, nodes:g.nodes, edges:g.edges, meta:nodeMeta, pos, back, width:totalW, height:totalH };
-  }
-
-  // TB/BT-ish: vertical layers, nodes spread horizontally within a layer
-  const GAP_X = 30;
-  const GAP_Y = 62;
-
-  const layerHeights = layers.map(ids=>{
-    let mh = 0;
-    for(const id of ids) mh = Math.max(mh, nodeMeta.get(id).h);
-    return mh || MIN_H_RECT;
-  });
-
-  const layerWidths = layers.map(ids=>{
-    let w = 0;
-    for(let i=0;i<ids.length;i++){
-      w += nodeMeta.get(ids[i]).w;
-      if(i) w += GAP_X;
-    }
-    return w;
-  });
-
-  const innerW = Math.max(...layerWidths, 240);
-  const totalW = innerW + PAD*2;
-
-  const yByLayer = [];
-  let y = PAD;
-  for(let i=0;i<layers.length;i++){
-    y += layerHeights[i]/2;
-    yByLayer.push(y);
-    y += layerHeights[i]/2 + GAP_Y;
-  }
-  const totalH = y - GAP_Y + PAD;
-
-  const pos = new Map();
-  for(let li=0; li<layers.length; li++){
-    const ids = layers[li];
-    const lw = layerWidths[li];
-    let x = (totalW - lw)/2;
-    for(let i=0;i<ids.length;i++){
-      const id = ids[i];
-      const m = nodeMeta.get(id);
-      const cx = x + m.w/2;
-      const cy = yByLayer[li];
-      pos.set(id, { x:cx, y:cy, w:m.w, h:m.h, layer:li });
-      x += m.w + GAP_X;
-    }
-  }
-
-  return { dir, nodes:g.nodes, edges:g.edges, meta:nodeMeta, pos, back, width:totalW, height:totalH };
-}
-
-function renderFlowchartSvg(g){
-  const arrowId = 'mmdArrow' + Math.random().toString(36).slice(2,7);
-
-  // helper: anchor points
-  const anchor = (p, which)=>{
-    if(which==='top') return [p.x, p.y - p.h/2];
-    if(which==='bot') return [p.x, p.y + p.h/2];
-    if(which==='left') return [p.x - p.w/2, p.y];
-    if(which==='right') return [p.x + p.w/2, p.y];
-    return [p.x,p.y];
-  };
-
-  // compute routing extents
-  let maxX = -Infinity, maxY = -Infinity, minX = Infinity, minY = Infinity;
-  const bump = (x,y)=>{
-    if(!Number.isFinite(x) || !Number.isFinite(y)) return;
-    minX = Math.min(minX, x);
-    minY = Math.min(minY, y);
-    maxX = Math.max(maxX, x);
-    maxY = Math.max(maxY, y);
-  };
-
-  for(const p of g.pos.values()){
-    bump(p.x - p.w/2, p.y - p.h/2);
-    bump(p.x + p.w/2, p.y + p.h/2);
-  }
-
-  // for back-edge routing
-  let rightMost = -Infinity, bottomMost = -Infinity;
-  for(const p of g.pos.values()){
-    rightMost = Math.max(rightMost, p.x + p.w/2);
-    bottomMost = Math.max(bottomMost, p.y + p.h/2);
-  }
-
-  const pathFor = (e)=>{
-    const a = g.pos.get(e.from);
-    const b = g.pos.get(e.to);
-    if(!a || !b) return { d:'', labelPos:null, pts:[] };
-
-    const isLR = (g.dir==='LR' || g.dir==='RL');
-    const isBack = g.back.has(e.from+'->'+e.to) || (!isLR && (b.layer <= a.layer)) || (isLR && (b.x <= a.x));
-
-    const pts = [];
-    if(isBack){
-      const loop = 44;
-      if(!isLR){
-        const [sx,sy] = anchor(a,'right');
-        const [ex,ey] = anchor(b,'top');
-        const outX = rightMost + loop;
-        const y1 = sy;
-        const y2 = Math.min(ey - 18, sy + 18);
-        const d = `M ${sx} ${sy} L ${outX} ${y1} L ${outX} ${y2} L ${ex} ${y2} L ${ex} ${ey}`;
-        pts.push([sx,sy],[outX,y1],[outX,y2],[ex,y2],[ex,ey]);
-        return { d, labelPos: e.label? [outX-8, (y1+y2)/2] : null, pts };
-      }else{
-        const [sx,sy] = anchor(a,'bot');
-        const [ex,ey] = anchor(b,'left');
-        const outY = bottomMost + loop;
-        const x2 = Math.min(ex - 18, sx + 18);
-        const d = `M ${sx} ${sy} L ${sx} ${outY} L ${x2} ${outY} L ${x2} ${ey} L ${ex} ${ey}`;
-        pts.push([sx,sy],[sx,outY],[x2,outY],[x2,ey],[ex,ey]);
-        return { d, labelPos: e.label? [(sx+ex)/2, outY-8] : null, pts };
-      }
-    }
-
-    if(!isLR){
-      const [sx,sy] = anchor(a,'bot');
-      const [ex,ey] = anchor(b,'top');
-      const dy = Math.max(40, Math.abs(ey - sy) * 0.5);
-      const c1x = sx, c1y = sy + dy;
-      const c2x = ex, c2y = ey - dy;
-      const d = `M ${sx} ${sy} C ${c1x} ${c1y} ${c2x} ${c2y} ${ex} ${ey}`;
-      pts.push([sx,sy],[c1x,c1y],[c2x,c2y],[ex,ey]);
-      return { d, labelPos: e.label? [(sx+ex)/2, (sy+ey)/2 - 8] : null, pts };
-    }else{
-      const [sx,sy] = anchor(a,'right');
-      const [ex,ey] = anchor(b,'left');
-      const dx = Math.max(52, Math.abs(ex - sx) * 0.5);
-      const c1x = sx + dx, c1y = sy;
-      const c2x = ex - dx, c2y = ey;
-      const d = `M ${sx} ${sy} C ${c1x} ${c1y} ${c2x} ${c2y} ${ex} ${ey}`;
-      pts.push([sx,sy],[c1x,c1y],[c2x,c2y],[ex,ey]);
-      return { d, labelPos: e.label? [(sx+ex)/2, (sy+ey)/2 - 8] : null, pts };
-    }
-  };
-
-  const edgePathSvg = (e)=>{
-    const info = pathFor(e);
-    if(!info.d) return '';
-    for(const [x,y] of info.pts) bump(x,y);
-
-    let cls = 'mmd-edge';
-    if(e.style==='dashed') cls += ' mmd-edge-dashed';
-    if(e.style==='thick') cls += ' mmd-edge-thick';
-
-    // arrow on last segment
-    const path = `<path class="${cls}" d="${info.d}" marker-end="url(#${arrowId})"></path>`;
-
-    let lbl = '';
-    if(e.label && info.labelPos){
-      const [lx,ly] = info.labelPos;
-      // bump a small label box
-      const lw = __mmdTextMeasurer.measure(e.label, '600 12px system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif');
-      bump(lx - lw/2, ly-10);
-      bump(lx + lw/2, ly+10);
-      lbl = `<text class="mmd-edge-label" x="${lx}" y="${ly}" text-anchor="middle" dominant-baseline="central">${escSvg(e.label)}</text>`;
-    }
-    return path + lbl;
-  };
-
-  const nodeSvg = (n)=>{
-    const p = g.pos.get(n.id);
-    const meta = g.meta.get(n.id);
-    if(!p || !meta) return '';
-    const x0 = p.x - p.w/2;
-    const y0 = p.y - p.h/2;
-
-    let shapeSvg = '';
-    if(n.shape === 'diamond'){
-      const cx = p.x, cy = p.y;
-      const w = p.w, hh = p.h;
-      const pts = [
-        [cx, cy - hh/2],
-        [cx + w/2, cy],
-        [cx, cy + hh/2],
-        [cx - w/2, cy]
-      ];
-      shapeSvg = `<polygon class="mmd-node" points="${pts.map(pt=>pt.join(',')).join(' ')}"></polygon>`;
-    }else if(n.shape === 'round'){
-      const r = 14;
-      shapeSvg = `<rect class="mmd-node" x="${x0}" y="${y0}" width="${p.w}" height="${p.h}" rx="${r}" ry="${r}"></rect>`;
-    }else{
-      shapeSvg = `<rect class="mmd-node" x="${x0}" y="${y0}" width="${p.w}" height="${p.h}" rx="2" ry="2"></rect>`;
-    }
-
-    // Labels (centered, multiline)
-    const lines = meta.lines || [n.label||''];
-    const lineH = 18;
-    const startY = p.y - ((lines.length-1) * lineH)/2;
-    const text = lines.map((ln,i)=>{
-      const yy = startY + i*lineH;
-      return `<text class="mmd-label" x="${p.x}" y="${yy}" text-anchor="middle" dominant-baseline="central">${escSvg(ln)}</text>`;
-    }).join('');
-
-    return `<g class="mmd-n">${shapeSvg}${text}</g>`;
-  };
-
-  const edgesSvg = g.edges.map(edgePathSvg).join('');
-  const nodesSvg = Array.from(g.nodes.values()).sort((a,b)=> (a._order??0)-(b._order??0)).map(nodeSvg).join('');
-
-  const margin = 28;
-  const vbX = Math.floor((Number.isFinite(minX)?minX:0) - margin);
-  const vbY = Math.floor((Number.isFinite(minY)?minY:0) - margin);
-  const vbW = Math.ceil(((Number.isFinite(maxX)?maxX:0) - (Number.isFinite(minX)?minX:0)) + margin*2);
-  const vbH = Math.ceil(((Number.isFinite(maxY)?maxY:0) - (Number.isFinite(minY)?minY:0)) + margin*2);
-
-  // Provide intrinsic pixel size; JS/CSS will downscale to fit (and cap upscaling).
-  const svg =
-`<svg class="mmd" xmlns="http://www.w3.org/2000/svg"
-  width="${vbW}" height="${vbH}"
-  data-vbw="${vbW}" data-vbh="${vbH}"
-  viewBox="${vbX} ${vbY} ${vbW} ${vbH}"
-  preserveAspectRatio="xMidYMid meet" role="img" aria-label="Diagram">
-  <defs>
-    <marker id="${arrowId}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"></path>
-    </marker>
-  </defs>
-  ${edgesSvg}
-  ${nodesSvg}
-</svg>`;
-  return svg;
-}
-
-// Fit diagrams to container without insane upscaling.
-let __mmdFitRaf = 0;
-function fitMermaidSvgs(root){
-  const scope = root || document;
-  const svgs = scope.querySelectorAll ? scope.querySelectorAll('svg.mmd[data-vbw]') : [];
-  const MAX_UP_SMALL = 1.55; // allow small graphs to grow
-  const MAX_UP_MED   = 1.25;
-  const MAX_UP_LARGE = 1.10;
-  svgs.forEach(svg=>{
-    const vbw = Number(svg.dataset.vbw||0);
-    if(!vbw) return;
-    const wrap = svg.closest('.mmd-wrap');
-    const w = wrap ? wrap.clientWidth : (svg.parentElement ? svg.parentElement.clientWidth : 0);
-    if(!w) return;
-    const maxUp = vbw < 520 ? MAX_UP_SMALL : (vbw < 820 ? MAX_UP_MED : MAX_UP_LARGE);
-    const desired = Math.min(w, vbw * maxUp);
-    svg.style.width = Math.max(60, Math.floor(desired)) + 'px';
-    svg.style.height = 'auto';
-  });
-}
-function scheduleFitMermaid(root){
-  if(__mmdFitRaf) cancelAnimationFrame(__mmdFitRaf);
-  __mmdFitRaf = requestAnimationFrame(()=>{ __mmdFitRaf=0; fitMermaidSvgs(root); });
-}
-window.addEventListener('resize', ()=>scheduleFitMermaid(document));
-// ---------- /Minimal Mermaid renderer ----------
-
-function md(md, streaming=false, options=null){
-  const raw = String(md ?? '');
-
-  // ---- Helpers: \boxed{...} -------------------------------------------------
-  // MathML support for <menclose> (boxed) is inconsistent across browsers.
-  // Instead of relying on MathML boxes, we strip \boxed{...} from TeX and draw a
-  // stable HTML/CSS box around the rendered MathML.
-  const stripAllBoxed = (tex)=>{
-    const s = String(tex ?? '');
-    let i = 0;
-    let out = '';
-    let changed = false;
-
-    const startsWithBoxed = (idx)=> s.slice(idx, idx+6) === '\\boxed';
-    const isWS = (ch)=> ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
-
-    while (i < s.length){
-      if (!startsWithBoxed(i)) { out += s[i++]; continue; }
-
-      // Found "\\boxed". Skip it and any whitespace, then require an opening "{".
-      let j = i + 6;
-      while (j < s.length && isWS(s[j])) j++;
-      if (s[j] !== '{'){ out += s[i++]; continue; } // not a real boxed command
-
-      // Consume the {...} group with brace matching.
-      j++; // after '{'
-      let depth = 1;
-      let inner = '';
-      while (j < s.length){
-        const ch = s[j];
-        if (ch === '\\'){
-          // Keep escapes intact
-          inner += ch;
-          j++;
-          if (j < s.length){ inner += s[j]; j++; }
-          continue;
-        }
-        if (ch === '{'){ depth++; inner += ch; j++; continue; }
-        if (ch === '}'){
-          depth--;
-          if (depth === 0){ j++; break; }
-          inner += ch; j++; continue;
-        }
-        inner += ch; j++;
-      }
-      if (depth !== 0){
-        // Unbalanced braces: fall back to literal text.
-        out += s[i++];
-        continue;
-      }
-
-      // Replace the whole \boxed{...} with its content.
-      out += inner;
-      changed = true;
-      i = j;
-    }
-
-    return { tex: out, boxed: changed };
-  };
-
-  const renderMathHTML = (tex, display)=>{
-    const r = stripAllBoxed(tex);
-    const mml = texToMathML(r.tex, !!display);
-    if (!r.boxed) return mml;
-    const boxCls = display ? 'tex-boxed tex-boxed-block' : 'tex-boxed';
-    return `<span class="${boxCls}">${mml}</span>`;
-  };
-
-  // ---- 1) Extract fenced code blocks (closed) ----
-  const blocks = [];
-  // Fenced code blocks as people actually paste them:
-  // - allow indentation (lists/quotes)
-  // - allow Windows newlines
-  // - allow trailing whitespace after the closing fence
-  let tmp = raw.replace(/(^|\r?\n)[ \t]*```([^\r\n`]*)\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*(?=\r?\n|$)/g, (_m, pre, lang, code)=>{
-    const i = blocks.length;
-    blocks.push({ lang: (lang||'').trim(), code, open:false });
-    return `${pre}@@CODE_${i}@@`;
-  });
-
-  // ---- 1b) Treat an unfinished trailing fence as a code block (streaming-friendly) ----
-  // If there's an opening ``` that never closes (common while streaming), render it as code until end.
-  // We only ever convert the LAST unmatched fence to avoid eating earlier text.
-  const fence = '```';
-  const last = tmp.lastIndexOf(fence);
-  if (last !== -1) {
-    const after = tmp.slice(last + fence.length);
-    const nl = after.indexOf('\n');
-    if (nl !== -1) {
-      const lang = after.slice(0, nl).trim();
-      const rest = after.slice(nl + 1);
-      if (rest.indexOf(fence) === -1) {
-        const i = blocks.length;
-        blocks.push({ lang, code: rest, open:true });
-        tmp = tmp.slice(0, last) + `@@CODE_${i}@@`;
-      }
-    }
-  }
-
-  // ---- 2) Extract inline code spans BEFORE escaping/emphasis ----
-  // This avoids double-escaping (e.g. `<` inside inline code) while staying safe.
-  const inlines = [];
-  tmp = tmp.replace(/`([^`\n]+)`/g, (_m, code)=>{
-    const i = inlines.length;
-    inlines.push(code);
-    // Use a token that won't get mangled by emphasis rules.
-    // (Older builds used @@IC_0@@; we accept both when restoring.)
-    return `@@IC${i}@@`;
-  });
-
-  // ---- 2b) Extract LaTeX-style math BEFORE escaping/emphasis ----
-  // Supported delimiters:
-  // - inline: \( ... \)  or  $ ... $
-  // - block:  \[ ... \]  or  $$ ... $$
-  //
-  // Notes:
-  // - Parsing $...$ is intentionally conservative to avoid eating currency like "$10".
-  // - For a literal dollar sign, use \\$ (markdown-style escape).
-  const mathInline = [];
-  const mathBlock = [];
-
-  const isEscapedAt = (s, idx)=>{
-    // idx is the position of the delimiter char (e.g. '$')
-    let n = 0;
-    for (let i = idx - 1; i >= 0 && s[i] === '\\'; i--) n++;
-    return (n % 2) === 1;
-  };
-
-  const isWord = (c)=> !!c && /[A-Za-z0-9]/.test(c);
-  const openOK = (prev)=> !isWord(prev);
-  const closeOK = (next)=> !isWord(next);
-
-  const looksLikeMath = (tex)=>{
-    const t = String(tex ?? '').trim();
-    if (!t) return false;
-
-    // Pure numbers like "$10$" are far more likely currency than math.
-    if (/^-?\d+(?:[.,]\d+)*$/.test(t)) return false;
-
-    // TeX-ish signals
-    if (/\\[A-Za-z]+/.test(t)) return true;      // commands like \frac, \sqrt, \theta
-    if (/[\^_{}=<>]/.test(t)) return true;        // common TeX/math syntax
-    if (/[A-Za-z0-9]\s*[\+\-\*\/]\s*[A-Za-z0-9]/.test(t)) return true; // binary op
-    if (/^-?\d+[A-Za-z]+$/.test(t)) return true;  // 2x, 10n
-    if (/^[A-Za-z]{1,3}$/.test(t)) return true;    // a, x, ab
-
-    return false;
-  };
-
-  const extractDollarMath = (s)=>{
-    let out = '';
-    let i = 0;
-
-    while (i < s.length) {
-      const ch = s[i];
-
-      // Backslash-escaped dollar: "\$" -> literal "$"
-      if (ch === '\\' && s[i+1] === '$') {
-        out += '@@LITDOLLAR@@';
-        i += 2;
-        continue;
-      }
-
-      if (ch !== '$' || isEscapedAt(s, i)) {
-        out += ch;
-        i++;
-        continue;
-      }
-
-      // $$ ... $$ (block)
-      if (s[i+1] === '$') {
-        const start = i;
-        i += 2;
-        let j = i;
-        while (j < s.length) {
-          if (s[j] === '$' && s[j+1] === '$' && !isEscapedAt(s, j)) break;
-          j++;
-        }
-        if (j < s.length) {
-          const tex = s.slice(i, j);
-          const idx = mathBlock.length;
-          mathBlock.push(tex);
-          out += `@@MB${idx}@@`;
-          i = j + 2;
-          continue;
-        }
-        // Unclosed: keep literal
-        out += '$$';
-        i = start + 2;
-        continue;
-      }
-
-      // $ ... $ (inline)
-      const start = i;
-      const prev = s[start-1] || '';
-        if (!openOK(prev)) {
-        out += '$';
-        i = start + 1;
-        continue;
-      }
-
-      let j = start + 1;
-      let crossedLine = false;
-      while (j < s.length) {
-        // Inline $...$ must stay on one physical line. Without this guard an
-        // ordinary currency amount such as "$0.84" can accidentally pair with
-        // a later dollar sign (for example "0.84$") several paragraphs away,
-        // causing the whole intervening prose to be parsed as TeX/MathML.
-        // Multiline math is still supported via $$...$$ and \[...\].
-        if (s[j] === '\n' || s[j] === '\r') {
-          crossedLine = true;
-          break;
-        }
-
-        if (s[j] === '$' && !isEscapedAt(s, j)) {
-          // Skip $$ (block markers) when looking for an inline close.
-          if (s[j+1] === '$') { j += 2; continue; }
-          // Also skip if this '$' is the 2nd of a '$$' pair (rare but safe).
-          if (s[j-1] === '$') { j++; continue; }
-          break;
-        }
-        j++;
-      }
-
-      if (crossedLine || j >= s.length) {
-        out += '$';
-        i = start + 1;
-        continue;
-      }
-
-      const closeNext = s[j+1] || '';
-      if (!closeOK(closeNext)) {
-        out += '$';
-        i = start + 1;
-        continue;
-      }
-
-      const texRaw = s.slice(start + 1, j);
-
-      if (!looksLikeMath(texRaw)) {
-        // Not math (likely currency or normal text) -> keep literal '$'
-        out += '$';
-        i = start + 1;
-        continue;
-      }
-
-      const idx = mathInline.length;
-      mathInline.push(texRaw);
-      out += `@@MI${idx}@@`;
-      i = j + 1;
-    }
-
-    return out;
-  };
-
-  // Bracketed math first (can span newlines)
-  tmp = tmp.replace(/\\\[([\s\S]*?)\\\]/g, (_m, tex)=>{
-    const i = mathBlock.length;
-    mathBlock.push(tex);
-    return `@@MB${i}@@`;
-  });
-
-  tmp = tmp.replace(/\\\(([\s\S]*?)\\\)/g, (_m, tex)=>{
-    const i = mathInline.length;
-    mathInline.push(tex);
-    return `@@MI${i}@@`;
-  });
-
-  // Dollar-delimited math ($...$ / $$...$$)
-  tmp = extractDollarMath(tmp);
-// ---- 3) Escape everything else ----
-  tmp = esc(tmp).replace(/@@LITDOLLAR@@/g, ()=>'$');
-
-  // CommonMark does not treat underscores inside words as emphasis delimiters.
-  // Protect runs such as the underscores in `lazarus_whisper_input.mp3` before
-  // applying the deliberately small emphasis regexes below, then restore them.
-  // Without this, `_whisper_` is interpreted as italic and its underscores
-  // disappear from filenames, identifiers and similar text.
-  const intrawordUnderscores = [];
-  tmp = tmp.replace(/([A-Za-z0-9])(_+)(?=[A-Za-z0-9])/g, (_m, left, underscores)=>{
-    const i = intrawordUnderscores.length;
-    intrawordUnderscores.push(underscores);
-    return `${left}@@IWUS${i}@@`;
-  });
-
-  // ---- 4) Inline markdown (safe because we've escaped already) ----
-  tmp = tmp
-    // bold+italic (common forms)
-    .replace(/\*\*\*([\s\S]+?)\*\*\*/g, '<strong><em>$1</em></strong>')
-    .replace(/___([\s\S]+?)___/g, '<strong><em>$1</em></strong>')
-    .replace(/\*\*_([^_\n]+)_\*\*/g, '<strong><em>$1</em></strong>')
-    .replace(/__\*([^*\n]+)\*__/g, '<strong><em>$1</em></strong>')
-    // bold
-    .replace(/\*\*([\s\S]+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/__([\s\S]+?)__/g, '<strong>$1</strong>')
-    // italic
-    .replace(/\*([^\n*]+)\*/g, '<em>$1</em>')
-    .replace(/_([^_\n]+)_/g, '<em>$1</em>')
-    // strike
-    .replace(/~~([^\n~]+)~~/g, '<del>$1</del>')
-    // links
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-
-  // Restore literal intraword underscores after emphasis parsing.
-  tmp = tmp.replace(/@@IWUS(\d+)@@/g, (_m, n)=> intrawordUnderscores[Number(n)] ?? '');
-
-  // ---- 4b) Restore inline code spans ----
-  tmp = tmp.replace(/@@IC_?(\d+)@@/g, (_m, n)=>{
-    const code = inlines[Number(n)] ?? '';
-    return `<code>${esc(code)}</code>`;
-  });
-
-  // ---- 4c) Restore inline math ----
-  tmp = tmp.replace(/@@(?:MI|MATHI_)(\d+)@@/g, (_m, n)=>{
-    const tex = mathInline[Number(n)] ?? '';
-    return `<span class="math math-inline">${renderMathHTML(tex, false)}</span>`;
-  });
-
-  // ---- 5) Block markdown (headings, lists, blockquotes, hr, tables, paragraphs, code placeholders) ----
-  const lines = tmp.split('\n');
-  const out = [];
-  // Nested lists need a stack (indent-level aware).
-  const listStack = []; // {type:'ul'|'ol', level:int, liOpen:bool}
-  let inBQ = false;
-  let para = [];
-
-  const flushPara = ()=>{
-    if (!para.length) return;
-    out.push(`<p>${para.join('<br>')}</p>`);
-    para = [];
-  };
-
-  const closeLists = ()=>{
-    while(listStack.length){
-      const top = listStack[listStack.length-1];
-      if(top.liOpen){ out.push('</li>'); top.liOpen=false; }
-      out.push(`</${top.type}>`);
-      listStack.pop();
-    }
-  };
-
-  const closeListsBQ = ()=>{
-    closeLists();
-    if (inBQ){ out.push('</blockquote>'); inBQ=false; }
-  };
-
-  const hardBreakBlock = ()=>{
-    flushPara();
-    closeListsBQ();
-  };
-
-  // Open/continue a nested list stack.
-  //
-  // For ordered lists we try to preserve explicit numbering (e.g. sectioned
-  // reports like "2. ..." / "3. ..."). We only set an <ol start> when the
-  // first marker isn't "1" so that classic Markdown style (all items written
-  // as "1.") still auto-increments.
-  const ensureList = (type, level, startNum)=>{
-    const cur = listStack[listStack.length-1];
-
-    const openTag = ()=>{
-      if (type === 'ol'){
-        const n = Number(startNum);
-        if (Number.isFinite(n) && n > 1) return `<ol start="${n}">`;
-      }
-      return `<${type}>`;
-    };
-
-    // Start fresh
-    if(!cur){
-      out.push(openTag());
-      listStack.push({type, level, liOpen:false});
-      return;
-    }
-
-    // Go deeper: open a nested list inside the current <li>
-    if(level > cur.level){
-      if(!cur.liOpen){
-        // Defensive: if we somehow don't have an open li, open one.
-        out.push('<li>');
-        cur.liOpen=true;
-      }
-      out.push(openTag());
-      listStack.push({type, level, liOpen:false});
-      return;
-    }
-
-    // Go up: close lists until we reach the target level
-    while(listStack.length && listStack[listStack.length-1].level > level){
-      const top = listStack[listStack.length-1];
-      if(top.liOpen){ out.push('</li>'); top.liOpen=false; }
-      out.push(`</${top.type}>`);
-      listStack.pop();
-    }
-
-    // Now we're at the right level (or stack is empty)
-    const nowTop = listStack[listStack.length-1];
-    if(!nowTop){
-      out.push(openTag());
-      listStack.push({type, level, liOpen:false});
-      return;
-    }
-
-    // Same level, but list type changes
-    if(nowTop.type !== type){
-      if(nowTop.liOpen){ out.push('</li>'); nowTop.liOpen=false; }
-      out.push(`</${nowTop.type}>`);
-      listStack.pop();
-      out.push(openTag());
-      listStack.push({type, level, liOpen:false});
-      return;
-    }
-
-    // Same level, same type: close previous li
-    if(nowTop.liOpen){ out.push('</li>'); nowTop.liOpen=false; }
-  };
-
-  const splitRow = (row)=>{
-    let s = row.trim();
-    if (s.startsWith('|')) s = s.slice(1);
-    if (s.endsWith('|')) s = s.slice(0, -1);
-    return s.split('|').map(c=>c.trim());
-  };
-
-  const alignFromSep = (cell)=>{
-    const c = cell.trim();
-    const left = c.startsWith(':');
-    const right = c.endsWith(':');
-    if (left && right) return 'center';
-    if (right) return 'right';
-    if (left) return 'left';
-    return '';
-  };
-
-  // Treat literal <br> tags inside table cells as line breaks.
-  // We only do this inside tables to avoid enabling raw HTML elsewhere.
-  const fixBrInTableCell = (s)=>{
-    const html = String(s ?? '');
-    // Avoid converting inside inline code spans (<code>...</code>).
-    const parts = html.split(/(<code>[\s\S]*?<\/code>)/g);
-    for (let i=0;i<parts.length;i++){
-      if (parts[i].startsWith('<code>')) continue;
-      parts[i] = parts[i].replace(/&lt;br\s*\/?\s*&gt;/gi, '<br>');
-    }
-    return parts.join('');
-  };
-
-  const isTableSep = (row)=>{
-    const r = row.trim();
-    if (!r.includes('-') || !r.includes('|')) return false;
-    return /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(r);
-  };
-
-  for (let i=0;i<lines.length;i++){
-    const t = lines[i].trimEnd();
-
-    // Code block placeholder (as a full line)
-    // Allow leading/trailing whitespace so indented fences don't leak @@CODE_x@@.
-    // Using \s* here is more robust than trim(), because some editors insert odd whitespace.
-    const codeMatch = t.match(/^\s*@@CODE_(\d+)@@\s*$/);
-    if (codeMatch){
-      hardBreakBlock();
-      const idx = Number(codeMatch[1]);
-      const b = blocks[idx];
-      const cls = b?.lang ? ` class="language-${esc(b.lang)}"` : '';
-      const open = b?.open ? ' data-open="1"' : '';
-      const langNorm = String(b?.lang || '').trim().toLowerCase();
-
-      // Mermaid (minimal subset) -> inline SVG
-      if (langNorm === 'mermaid'){
-        let svg = '';
-        try{ svg = mermaidToSvg(String(b?.code ?? '')); }catch(_){ svg = ''; }
-        if (svg){
-          out.push(
-            `<div class="codeblock mermaid-block"${open}>` +
-              `<button class="code-download" title="Download" aria-label="Download">${iconSvg('download')}</button>` +
-              `<button class="code-copy" title="Copy">⧉</button>` +
-              `<div class="mmd-wrap">${svg}</div>` +
-              `<pre class="mmd-src" hidden><code class="language-mermaid">${esc(b?.code ?? '')}</code></pre>` +
-            `</div>`
-          );
-          continue;
-        }
-      }
-
-      // Preview support:
-      // - html/htm: render as-is
-      // - svg (or xml/no lang that looks like <svg>): wrap in a simple HTML document
-      const rawCodeForPreview = String(b?.code ?? '');
-      const stripped = rawCodeForPreview.replace(/^\s*<\?xml[^>]*>\s*/i, '').trim();
-      const looksSvg = /^<svg[\s>]/i.test(stripped);
-
-      const previewType =
-        (langNorm === 'html' || langNorm === 'htm') ? 'html' :
-        (langNorm === 'svg' || ((langNorm === 'xml' || !langNorm) && looksSvg)) ? 'svg' :
-        '';
-
-      const previewBtn = previewType
-        ? `<button class="code-preview" data-preview-type="${previewType}" title="Preview" aria-label="Preview">${iconSvg('eye')}</button>`
-        : '';
-
-      const downloadBtn = `<button class="code-download" title="Download" aria-label="Download">${iconSvg('download')}</button>`;
-      const info = languageInfo(langNorm);
-      const label = info?.name || b?.lang || 'Code';
-      const codeHtml = highlightCode(rawCodeForPreview, langNorm, {enabled:false});
-      out.push(
-        `<div class="codeblock codeblock-labeled"${open}>` +
-          `<div class="code-language" title="${esc(label)}">${esc(label)}</div>` +
-          `${previewBtn}` +
-          `${downloadBtn}` +
-          `<button class="code-copy" title="Copy">⧉</button>` +
-          `<pre><code${cls} data-highlight-lang="${esc(langNorm)}">${codeHtml}</code></pre>` +
-        `</div>`
-      );
-      continue;
-    }
-
-    // Block math placeholder (as a full line)
-    const mathBlockMatch = t.match(/^\s*@@(?:MB|MATHB_)(\d+)@@\s*$/);
-    if (mathBlockMatch){
-      hardBreakBlock();
-      const idx = Number(mathBlockMatch[1]);
-      const tex = (mathBlock[idx] ?? '');
-      out.push(`<div class="math math-block">${renderMathHTML(tex, true)}</div>`);
-      continue;
-    }
-
-    // Blank lines: keep lists open if the next non-empty line continues the list.
-    // (Otherwise ordered lists will restart at 1 after each blank line.)
-    if (t.trim() === ''){
-      if (listStack.length){
-        // Look ahead to the next non-empty line
-        let j = i + 1;
-        while (j < lines.length && String(lines[j] ?? '').trim() === '') j++;
-        const nxt = (j < lines.length) ? String(lines[j] ?? '').trimEnd() : '';
-
-        const nextContinuesList =
-          /^\s*[-*+]\s+/.test(nxt) ||          // ul
-          /^\s*\d+\.\s+/.test(nxt) ||         // ol
-          /^\s+\S/.test(nxt);                  // indented continuation
-
-        if (nextContinuesList){
-          // End any paragraph, but do NOT close the list.
-          flushPara();
-          continue;
-        }
-      }
-      hardBreakBlock();
-      continue;
-    }
-
-    // Table (header row + separator row)
-    if (t.includes('|') && i+1 < lines.length && isTableSep(lines[i+1])) {
-      hardBreakBlock();
-
-      const headerCells = splitRow(t);
-      const sepCells = splitRow(lines[i+1]);
-      const aligns = sepCells.map(alignFromSep);
-
-      const rows = [];
-      i += 2; // consume header + separator
-      for (; i < lines.length; i++) {
-        const rowLine = lines[i].trimEnd();
-        if (!rowLine.trim()) break;
-        if (/^(#{1,6})\s+/.test(rowLine.trim())) break;
-        if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(rowLine.trim())) break;
-        if (/^\s*@@CODE_(\d+)@@\s*$/.test(rowLine)) break;
-        if (!rowLine.includes('|')) break;
-        rows.push(splitRow(rowLine));
-      }
-      i -= 1; // compensate for loop increment
-
-      const ths = headerCells.map((c, idx)=>{
-        const a = aligns[idx] ? ` style="text-align:${aligns[idx]}"` : '';
-        return `<th${a}>${fixBrInTableCell(c)}</th>`;
-      }).join('');
-
-      const trs = rows.map(r=>{
-        const tds = headerCells.map((_c, idx)=>{
-          const cell = (r[idx] ?? '');
-          const a = aligns[idx] ? ` style="text-align:${aligns[idx]}"` : '';
-          return `<td${a}>${fixBrInTableCell(cell)}</td>`;
-        }).join('');
-        return `<tr>${tds}</tr>`;
-      }).join('');
-
-      out.push(`<table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`);
-      continue;
-    }
-
-    // Horizontal rule
-    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(t.trim())){
-      hardBreakBlock();
-      out.push('<hr>');
-      continue;
-    }
-
-    // Headings
-    const h = t.match(/^(#{1,6})\s+(.+)$/);
-    if (h){
-      hardBreakBlock();
-      const lv = h[1].length;
-      out.push(`<h${lv}>${h[2].trim()}</h${lv}>`);
-      continue;
-    }
-
-    // Blockquote
-    const bq = t.match(/^&gt;\s?(.*)$/);
-    if (bq){
-      flushPara();
-      if (!inBQ){ closeLists(); out.push('<blockquote>'); inBQ=true; }
-      out.push(`<p>${bq[1]}</p>`);
-      continue;
-    }
-
-    // Unordered list (supports nesting via indentation)
-    const ul = t.match(/^(\s*)[-*+]\s+(.+)$/);
-    if (ul){
-      flushPara();
-      if (inBQ){ out.push('</blockquote>'); inBQ=false; }
-      const indent = (ul[1]||'').replace(/\t/g,'  ').length;
-      const level = Math.floor(indent/2);
-      ensureList('ul', level);
-      const top = listStack[listStack.length-1];
-      out.push(`<li>${ul[2]}`);
-      top.liOpen = true;
-      continue;
-    }
-
-    // Ordered list (supports nesting via indentation)
-    const ol = t.match(/^(\s*)(\d+)\.\s+(.+)$/);
-    if (ol){
-      flushPara();
-      if (inBQ){ out.push('</blockquote>'); inBQ=false; }
-      const num = Number(ol[2]);
-      const indent = (ol[1]||'').replace(/\t/g,'  ').length;
-      const level = Math.floor(indent/2);
-      ensureList('ol', level, num);
-      const top = listStack[listStack.length-1];
-      // Preserve explicit numbering when the marker isn't "1.".
-      // This keeps report-style numbering intact (1., 2., 3. ...), while still
-      // allowing classic Markdown lists written as all "1." to auto-increment.
-      const valueAttr = (Number.isFinite(num) && num !== 1) ? ` value="${num}"` : '';
-      out.push(`<li${valueAttr}>${ol[3]}`);
-      top.liOpen = true;
-      continue;
-    }
-
-    // Continuation line inside the current list item (keep it simple)
-    if (listStack.length){
-      const cur = listStack[listStack.length-1];
-      if (cur.liOpen && /^\s+\S/.test(t) && !/^(#{1,6})\s+/.test(t.trim()) && !/^\s*@@CODE_(\d+)@@\s*$/.test(t)){
-        out.push(`<div class="li-continue">${t.trim()}</div>`);
-        continue;
-      }
-    }
-
-    // Plain paragraph line (we join consecutive lines with <br>)
-    if (listStack.length || inBQ) closeListsBQ();
-    para.push(t);
-  }
-
-  flushPara();
-  closeListsBQ();
-  return out.join('\n');
-}
 
 
 
@@ -14045,6 +12465,14 @@ function md(md, streaming=false, options=null){
             ${actions}
           </div>
           <div style="margin-top:8px;"><img src="${esc(src)}" style="max-width:260px;border-radius:10px;border:1px solid var(--border);"></div>
+        </div>`;
+      }
+
+      if(a.type==='video' && a.url){
+        const actions = `<div class="att-actions">${dlBtn}${delBtn}${rmBtn}</div>`;
+        return `<div class="muted" style="margin-top:10px;">
+          <div class="att-row"><span class="att-label">${iconSvg('paperclip')} <b>${esc(a.name||'video')}</b> · ${esc(human(a.size||0))}</span>${actions}</div>
+          <div style="margin-top:8px;"><video controls playsinline preload="metadata" src="${esc(a.url)}" style="width:min(520px,100%);max-height:65vh;border-radius:10px;background:#000;"></video></div>
         </div>`;
       }
 
@@ -14622,6 +13050,7 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
         state.webtools.rag = !!wt.rag;
         state.webtools.rag_mode = normalizeChatRagMode(wt.rag_mode ?? wt.ragMode ?? 'default');
         state.webtools.image = !!(wt.image ?? wt.img ?? wt.image_generation);
+        state.webtools.video = !!wt.video && isVideoConfigured();
         state.webtools.document = !!(wt.document ?? wt.doc ?? wt.workspace);
         state.webtools.code_workspace = !!wt.code_workspace;
         state.webtools.workspace_id = String(wt.workspace_id || '');
@@ -14637,6 +13066,7 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
         state.webtools.rag = !!state.ui.ragAvailable && !!state.ui.ragAutoEnable;
         state.webtools.rag_mode = 'default';
         state.webtools.image = !!state.ui.imageAutoEnable;
+        state.webtools.video = defaultVideoToolsEnabled();
         state.webtools.document = false;
         state.webtools.code_workspace = false;
         state.webtools.workspace_id = '';
@@ -15156,6 +13586,7 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
         rag: !!(state.webtools && state.webtools.rag),
         rag_mode: normalizeChatRagMode(state.webtools?.rag_mode),
         image: !!(state.webtools && state.webtools.image),
+        video: !!(state.webtools && state.webtools.video && isVideoConfigured()),
         document: !!(state.webtools && state.webtools.document),
         code_workspace: !!(state.webtools && state.webtools.code_workspace),
         workspace_id: String(state.webtools?.workspace_id || ''),
@@ -15730,6 +14161,7 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
         rag: !!state.webtools.rag,
         rag_mode: normalizeChatRagMode(state.webtools.rag_mode),
         image: !!state.webtools.image,
+        video: !!state.webtools.video,
         document: !!state.webtools.document,
         code_workspace: !!state.webtools.code_workspace,
         workspace_id: String(state.webtools.workspace_id || ''),
@@ -16125,6 +14557,14 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
     try{
       const r = await api('models');
       state.models = r.models || state.models;
+      state.chatgptStatus = r.chatgpt_status || {};
+      for (const c of state.connections) {
+        if (c.connection_type!=='chatgpt') continue;
+        const status=state.chatgptStatus[c.id];
+        if (status==='reconnect_required') c.reconnect_required=1;
+        else if (status==='ok' || status==='no_models' || status==='unavailable') c.reconnect_required=0;
+      }
+      renderConnectionCards();
       renderModels();
       renderAgentCompactModelOptions();
       renderAgentSupervisorModelOptions();
@@ -16159,6 +14599,8 @@ ${String(a.name||a.url||a.type||'attachment').slice(0,120)}`);
       state.perms.inheritGlobalVoice = !!b.inherit_global_voice;
       state.ui.connectionId = b.selected_connection_id || state.ui.connectionId || '';
       state.models = b.models || [];
+      state.chatgptStatus = {};
+      for (const m of state.models) if (m.chatgpt_stale) state.chatgptStatus[m.connection_id]='unavailable';
       state.ui.modelCapabilityOverrides = (b.model_capability_overrides && typeof b.model_capability_overrides === 'object') ? b.model_capability_overrides : {};
       state.ui.model = b.selected_model || state.ui.model || '';
       state.defaults.systemPrompt = b.system_prompt || '';
@@ -16249,10 +14691,11 @@ if (settingWebToolMaxChars) settingWebToolMaxChars.value = String(state.ui.webTo
 renderWebSettingsUI();
 
 // Search settings
-state.ui.searchProvider = String(b.search_provider || state.ui.searchProvider || 'serper');
+state.ui.searchProvider = String(b.search_provider || state.ui.searchProvider || 'freeserp');
 state.ui.serperApiKey = String(b.serper_api_key || '');
 state.ui.braveApiKey = String(b.brave_api_key || '');
 state.ui.exaApiKey = String(b.exa_api_key || '');
+state.ui.firecrawlApiKey = String(b.firecrawl_api_key || '');
 state.ui.searchCustomUrl = String(b.search_custom_url || '');
 state.ui.searchCustomNewsUrl = String(b.search_custom_news_url || '');
 state.ui.searchCustomAllowPrivate = (b.search_custom_allow_private == null) ? false : (Number(b.search_custom_allow_private) !== 0);
@@ -16269,6 +14712,7 @@ if (settingSearchProvider) settingSearchProvider.value = state.ui.searchProvider
 if (settingSerperKey) settingSerperKey.value = state.ui.serperApiKey;
 if (settingBraveKey) settingBraveKey.value = state.ui.braveApiKey;
 if (settingExaKey) settingExaKey.value = state.ui.exaApiKey;
+if (settingFirecrawlKey) settingFirecrawlKey.value = state.ui.firecrawlApiKey;
 if (settingSearchCustomUrl) settingSearchCustomUrl.value = state.ui.searchCustomUrl;
 if (settingSearchCustomNewsUrl) settingSearchCustomNewsUrl.value = state.ui.searchCustomNewsUrl;
 if (settingSearchCustomAllowPrivate) settingSearchCustomAllowPrivate.checked = !!state.ui.searchCustomAllowPrivate;
@@ -16283,11 +14727,36 @@ if (settingSearchNum) settingSearchNum.value = String(state.ui.searchNum);
 renderSearchSettingsUI();
 
 
+// Video settings
+state.ui.videoConfig = b.video_comfyui_config && typeof b.video_comfyui_config === "object" ? b.video_comfyui_config : null;
+state.ui.videoI2VConfig = b.video_i2v_comfyui_config && typeof b.video_i2v_comfyui_config === "object" ? b.video_i2v_comfyui_config : null;
+state.ui.videoOpenRouter=b.video_openrouter_config||orVideoDefault();
+state.ui.videoI2VOpenRouter=b.video_i2v_openrouter_config||orVideoDefault();
 // Image settings
 state.ui.imageProvider = String(b.image_provider || state.ui.imageProvider || 'openai');
+state.ui.imageEditProvider = ['openai','openrouter','sdcpp'].includes(b.image_edit_provider) ? b.image_edit_provider : 'comfyui';
+state.ui.imageEditSdCppBaseUrl = String(b.image_edit_sdcpp_base_url || '');
+state.ui.imageEditSdCppApiKey = String(b.image_edit_sdcpp_api_key || '');
+state.ui.imageEditSdCppModel = String(b.image_edit_sdcpp_model || state.ui.imageEditSdCppModel || 'sd-cpp-local');
+state.ui.imageEditSdCppNegativePrompt = String(b.image_edit_sdcpp_negative_prompt || state.ui.imageEditSdCppNegativePrompt || '');
+state.ui.imageEditSdCppWidth = (b.image_edit_sdcpp_width == null) ? (state.ui.imageEditSdCppWidth ?? 512) : Number(b.image_edit_sdcpp_width);
+state.ui.imageEditSdCppHeight = (b.image_edit_sdcpp_height == null) ? (state.ui.imageEditSdCppHeight ?? 512) : Number(b.image_edit_sdcpp_height);
+state.ui.imageEditSdCppBatch = (b.image_edit_sdcpp_batch == null) ? (state.ui.imageEditSdCppBatch ?? 1) : Number(b.image_edit_sdcpp_batch);
+state.ui.imageEditSdCppSeed = (b.image_edit_sdcpp_seed == null) ? (state.ui.imageEditSdCppSeed ?? -1) : Number(b.image_edit_sdcpp_seed);
+state.ui.imageEditSdCppSteps = (b.image_edit_sdcpp_steps == null) ? (state.ui.imageEditSdCppSteps ?? 20) : Number(b.image_edit_sdcpp_steps);
+state.ui.imageEditSdCppCfgScale = (b.image_edit_sdcpp_cfg_scale == null) ? (state.ui.imageEditSdCppCfgScale ?? 7) : Number(b.image_edit_sdcpp_cfg_scale);
+state.ui.imageEditSdCppGuidance = (b.image_edit_sdcpp_guidance == null) ? (state.ui.imageEditSdCppGuidance ?? 3.5) : Number(b.image_edit_sdcpp_guidance);
+state.ui.imageEditSdCppSamplingMethod = String(b.image_edit_sdcpp_sampling_method || state.ui.imageEditSdCppSamplingMethod || '');
+state.ui.imageEditSdCppScheduler = String(b.image_edit_sdcpp_scheduler || state.ui.imageEditSdCppScheduler || '');
+state.ui.imageEditSdCppFlowShift = String(b.image_edit_sdcpp_flow_shift || state.ui.imageEditSdCppFlowShift || '');
+state.ui.imageEditSdCppExtraArgs = String(b.image_edit_sdcpp_extra_args || '');
+state.ui.imageEditSdCppTimeout = Number(b.image_edit_sdcpp_timeout_sec ?? 900);
+state.ui.imageEditSdCppAutoVaeTiling768 = Number(b.image_edit_sdcpp_auto_vae_tiling_768 ?? 1) !== 0;
+state.ui.imageEditOpenaiModel = String(b.image_edit_openai_model || 'gpt-image-2.6-sunburst');
+state.ui.imageEditOpenrouterModel = String(b.image_edit_openrouter_model || 'google/gemini-3-pro-image-preview');
 state.ui.imageBaseUrl = String(b.image_base_url || state.ui.imageBaseUrl || 'https://api.openai.com/v1');
 state.ui.imageApiKey = String(b.image_api_key || '');
-state.ui.imageModel = String(b.image_model || state.ui.imageModel || 'gpt-image-2');
+state.ui.imageModel = String(b.image_model || state.ui.imageModel || 'gpt-image-2.6-sunburst');
 state.ui.imageOpenrouterBaseUrl = String(b.image_openrouter_base_url || state.ui.imageOpenrouterBaseUrl || 'https://openrouter.ai/api/v1');
 state.ui.imageOpenrouterApiKey = String(b.image_openrouter_api_key || '');
 state.ui.imageOpenrouterModel = String(b.image_openrouter_model || state.ui.imageOpenrouterModel || 'google/gemini-3-pro-image-preview');
@@ -16309,6 +14778,8 @@ state.ui.imageSdCppExtraArgs = String(b.image_sdcpp_extra_args || state.ui.image
 state.ui.imageSdCppTimeout = (b.image_sdcpp_timeout_sec == null) ? (state.ui.imageSdCppTimeout ?? 900) : Number(b.image_sdcpp_timeout_sec);
 state.ui.imageSdCppAutoVaeTiling768 = (b.image_sdcpp_auto_vae_tiling_768 == null) ? (state.ui.imageSdCppAutoVaeTiling768 ?? true) : (Number(b.image_sdcpp_auto_vae_tiling_768) !== 0);
 state.ui.imageAutoEnable = (b.image_auto_enable == null) ? false : (Number(b.image_auto_enable) !== 0);
+state.ui.videoAutoEnable = (b.video_auto_enable == null) ? false : (Number(b.video_auto_enable) !== 0);
+if(videoEl('setting-video-auto-enable')) videoEl('setting-video-auto-enable').checked=!!state.ui.videoAutoEnable;
 state.ui.imageSize = String(b.image_size || state.ui.imageSize || 'auto');
 state.ui.imageQuality = String(b.image_quality || state.ui.imageQuality || 'auto');
 state.ui.imageBackground = String(b.image_background || state.ui.imageBackground || 'auto');
@@ -16408,6 +14879,7 @@ renderImageSettingsUI();
       state.webtools.rag = !!state.ui.ragAvailable && !!state.ui.ragAutoEnable;
       state.webtools.rag_mode = 'default';
       state.webtools.image = !!state.ui.imageAutoEnable;
+        state.webtools.video = defaultVideoToolsEnabled();
         state.webtools.document = false;
         state.webtools.code_workspace = false;
         state.webtools.workspace_id = '';
